@@ -15,7 +15,10 @@
 
 import numpy as np
 import struct as st
-import bitstruct as bs
+try:
+    import bitstruct.c as bs
+except ImportError:
+    import bitstruct as bs
 from cssrlib.cssrlib import cssr, sCSSR, prn2sat, sCType, cssre
 from cssrlib.gnss import uGNSS, sat2id, gpst2time, timediff, time2str, sat2prn
 from cssrlib.gnss import uTYP, uSIG, rSigRnx, bdt2time, bdt2gpst, glo2time
@@ -24,6 +27,118 @@ from cssrlib.gnss import gtime_t, sys2str, gpst2utc, sys2char
 from crccheck.crc import Crc24LteA
 from enum import IntEnum
 from cssrlib.gnss import Eph, Obs, Geph, Seph
+
+_POLY_CRC24Q = 0x1864CFB
+_CRC24Q_TBL = tuple(
+    (lambda i: [c := i << 16, [c := ((c << 1) ^ _POLY_CRC24Q) if (c & 0x800000) else (c << 1) for _ in range(8)], c & 0xFFFFFF][2])(i)
+    for i in range(256)
+)
+
+
+def _build_crc24q_tbl2():
+    tbl = _CRC24Q_TBL
+    tbl2 = [0] * 65536
+    for hi in range(256):
+        c1 = tbl[hi]
+        base = hi << 8
+        for lo in range(256):
+            tbl2[base | lo] = ((c1 << 8) ^ tbl[((c1 >> 16) ^ lo) & 0xFF]) & 0xFFFFFF
+    return tuple(tbl2)
+
+
+_CRC24Q_TBL2 = _build_crc24q_tbl2()
+_CRC24Q_ST = {}
+
+
+def _crc24q(buf, start=0, length=None):
+    """Compute RTCM 3 CRC-24Q over buf[start:start+length]."""
+    n = (len(buf) - start) if length is None else length
+    nh = n >> 1
+    uf = _CRC24Q_ST.get(nh)
+    if uf is None:
+        uf = st.Struct(f'>{nh}H').unpack_from
+        _CRC24Q_ST[nh] = uf
+    tbl2 = _CRC24Q_TBL2
+    c = 0
+    for w in uf(buf, start):
+        c = ((c << 16) ^ tbl2[((c >> 8) ^ w) & 0xFFFF]) & 0xFFFFFF
+    if n & 1:
+        c = ((c << 8) ^ _CRC24Q_TBL[((c >> 16) ^ buf[start + n - 1]) & 0xFF]) & 0xFFFFFF
+    return c
+
+
+def _ints(u, n):
+    """Convert n-bit RTCM sign-magnitude intS value to signed int."""
+    m = (1 << (n - 1)) - 1
+    return -(u & m) if (u >> (n - 1)) else u
+
+
+_BS_CACHE = {}
+
+
+def _bs_compile(fmt):
+    """Return cached compiled bitstruct parser."""
+    c = _BS_CACHE.get(fmt)
+    if c is None:
+        c = bs.compile(fmt)
+        _BS_CACHE[fmt] = c
+    return c
+
+
+_URAI_SVA = (2.0, 2.8, 4.0, 5.7, 8.0, 11.3, 16.0, 32.0,
+             64.0, 128.0, 256.0, 512.0, 1024.0, 2048.0, 4096.0, 8192.0)
+
+
+def _sisa2sva(sisa):
+    """Convert Galileo SISA index to accuracy value [m]."""
+    if sisa < 50:
+        return sisa * 0.01
+    if sisa < 75:
+        return sisa * 0.02 - 0.5
+    if sisa < 100:
+        return sisa * 0.04 - 2.0
+    if sisa < 126:
+        return sisa * 0.16 - 14.0
+    if sisa == 255:
+        return -1.0
+    return np.nan
+
+
+_MSM_SIG_TBL = {
+    uGNSS.GPS: {
+        2: uSIG.L1C, 3: uSIG.L1P, 4: uSIG.L1W, 8: uSIG.L2C, 9: uSIG.L2P,
+        10: uSIG.L2W, 15: uSIG.L2S, 16: uSIG.L2L, 17: uSIG.L2X, 22: uSIG.L5I,
+        23: uSIG.L5Q, 24: uSIG.L5X, 30: uSIG.L1S, 31: uSIG.L1L, 32: uSIG.L1X,
+    },
+    uGNSS.GLO: {
+        2: uSIG.L1C, 3: uSIG.L1P, 8: uSIG.L2C, 9: uSIG.L2P, 10: uSIG.L4A,
+        11: uSIG.L4B, 12: uSIG.L4X, 13: uSIG.L6A, 14: uSIG.L6X, 15: uSIG.L3I,
+        16: uSIG.L3Q, 17: uSIG.L3X,
+    },
+    uGNSS.GAL: {
+        2: uSIG.L1C, 3: uSIG.L1A, 4: uSIG.L1B, 5: uSIG.L1X, 6: uSIG.L1Z,
+        8: uSIG.L6C, 9: uSIG.L6A, 10: uSIG.L6B, 11: uSIG.L6X, 12: uSIG.L6Z,
+        14: uSIG.L7I, 15: uSIG.L7Q, 16: uSIG.L7X, 18: uSIG.L8I, 19: uSIG.L8Q,
+        20: uSIG.L8X, 22: uSIG.L5I, 23: uSIG.L5Q, 24: uSIG.L5X,
+    },
+    uGNSS.BDS: {
+        2: uSIG.L2I, 3: uSIG.L2Q, 4: uSIG.L2X, 8: uSIG.L6I, 9: uSIG.L6Q,
+        10: uSIG.L6X, 14: uSIG.L7I, 15: uSIG.L7Q, 16: uSIG.L7X, 22: uSIG.L5D,
+        23: uSIG.L5P, 24: uSIG.L5X, 25: uSIG.L7D, 30: uSIG.L1D, 31: uSIG.L1P,
+        32: uSIG.L1X,
+    },
+    uGNSS.QZS: {
+        2: uSIG.L1C, 3: uSIG.L1E, 9: uSIG.L6S, 10: uSIG.L6L, 11: uSIG.L6X,
+        15: uSIG.L2S, 16: uSIG.L2L, 17: uSIG.L2X, 22: uSIG.L5I, 23: uSIG.L5Q,
+        24: uSIG.L5X, 30: uSIG.L1S, 31: uSIG.L1L, 32: uSIG.L1X,
+    },
+    uGNSS.SBS: {
+        2: uSIG.L1C, 22: uSIG.L5I, 23: uSIG.L5Q, 24: uSIG.L5X,
+    },
+    uGNSS.IRN: {
+        8: uSIG.L9A, 22: uSIG.L5A,
+    },
+}
 
 
 class sRTCM(IntEnum):
@@ -34,6 +149,7 @@ class sRTCM(IntEnum):
     ANT_DESC = 1003
     ANT_POS = 1004
     GLO_BIAS = 1005
+    SYS_PARAM = 1006
     GPS_EPH = 1011
     GLO_EPH = 1012
     GAL_EPH = 1013
@@ -301,7 +417,8 @@ class rtcmUtil:
 
     msm_t = {
         uGNSS.GPS: 1071, uGNSS.GLO: 1081, uGNSS.GAL: 1091,
-        uGNSS.SBS: 1101, uGNSS.QZS: 1111, uGNSS.BDS: 1121
+        uGNSS.SBS: 1101, uGNSS.QZS: 1111, uGNSS.BDS: 1121,
+        uGNSS.IRN: 1131,
     }
 
     ssr_t = {
@@ -610,120 +727,7 @@ class rtcmUtil:
 
     def msm2rsig(self, sys: uGNSS, utyp: uTYP, ssig):
         """Convert ssig to rSigRnx for MSM."""
-        gps_tbl = {
-            2: uSIG.L1C,
-            3: uSIG.L1P,
-            4: uSIG.L1W,
-            8: uSIG.L2C,
-            9: uSIG.L2P,
-            10: uSIG.L2W,
-            15: uSIG.L2S,
-            16: uSIG.L2L,
-            17: uSIG.L2X,
-            22: uSIG.L5I,
-            23: uSIG.L5Q,
-            24: uSIG.L5X,
-            30: uSIG.L1S,
-            31: uSIG.L1L,
-            32: uSIG.L1X,
-        }
-        glo_tbl = {
-            2: uSIG.L1C,
-            3: uSIG.L1P,
-            8: uSIG.L2C,
-            9: uSIG.L2P,
-            10: uSIG.L4A,
-            11: uSIG.L4B,
-            12: uSIG.L4X,
-            13: uSIG.L6A,
-            14: uSIG.L6X,
-            15: uSIG.L3I,
-            16: uSIG.L3Q,
-            17: uSIG.L3X,
-        }
-
-        gal_tbl = {
-            2: uSIG.L1C,
-            3: uSIG.L1A,
-            4: uSIG.L1B,
-            5: uSIG.L1X,
-            6: uSIG.L1Z,
-            8: uSIG.L6C,
-            9: uSIG.L6A,
-            10: uSIG.L6B,
-            11: uSIG.L6X,
-            12: uSIG.L6Z,
-            14: uSIG.L7I,
-            15: uSIG.L7Q,
-            16: uSIG.L7X,
-            18: uSIG.L8I,
-            19: uSIG.L8Q,
-            20: uSIG.L8X,
-            22: uSIG.L5I,
-            23: uSIG.L5Q,
-            24: uSIG.L5X,
-        }
-
-        bds_tbl = {
-            2: uSIG.L2I,
-            3: uSIG.L2Q,
-            4: uSIG.L2X,
-            8: uSIG.L6I,
-            9: uSIG.L6Q,
-            10: uSIG.L6X,
-            14: uSIG.L7I,
-            15: uSIG.L7Q,
-            16: uSIG.L7X,
-            22: uSIG.L5D,
-            23: uSIG.L5P,
-            24: uSIG.L5X,
-            25: uSIG.L7D,
-            30: uSIG.L1D,
-            31: uSIG.L1P,
-            32: uSIG.L1X,
-        }
-
-        qzs_tbl = {
-            2: uSIG.L1C,
-            3: uSIG.L1E,
-            9: uSIG.L6S,
-            10: uSIG.L6L,
-            11: uSIG.L6X,
-            15: uSIG.L2S,
-            16: uSIG.L2L,
-            17: uSIG.L2X,
-            22: uSIG.L5I,
-            23: uSIG.L5Q,
-            24: uSIG.L5X,
-            30: uSIG.L1S,
-            31: uSIG.L1L,
-            32: uSIG.L1X,
-        }
-
-        sbs_tbl = {
-            2: uSIG.L1C,
-            22: uSIG.L5I,
-            23: uSIG.L5Q,
-            24: uSIG.L5X,
-        }
-
-        irn_tbl = {
-            8: uSIG.L9A,
-            22: uSIG.L5A,
-        }
-
-        usig_tbl_ = {
-            uGNSS.GPS: gps_tbl,
-            uGNSS.GLO: glo_tbl,
-            uGNSS.GAL: gal_tbl,
-            uGNSS.BDS: bds_tbl,
-            uGNSS.QZS: qzs_tbl,
-            uGNSS.SBS: sbs_tbl,
-            uGNSS.IRN: irn_tbl,
-        }
-
-        usig_tbl = usig_tbl_[sys]
-        return rSigRnx(sys, utyp, usig_tbl[ssig])
+        return rSigRnx(sys, utyp, _MSM_SIG_TBL[sys][ssig])
 
     def is_ssrtype(self, msgtype, tstmsg=False):
         """Check if the message type is MSM."""
@@ -797,10 +801,19 @@ class rtcmUtil:
         return prn2sat(sys, prn)
 
     def adjustweek(self, week: int, tref: gtime_t):
-        """Adjust week number considering reference time."""
-        week_, _ = time2gpst(tref)
-        week_ref = (week_//1024)*1024
-        return (week % 1024) + week_ref
+        """Adjust 10-bit week number considering reference time."""
+        if tref is not None and tref.time > 0:
+            week_, _ = time2gpst(tref)
+        elif getattr(self, 'week', 0) > 0:
+            week_ = self.week
+        else:
+            return week
+        wk = (week % 1024) + (week_ // 1024) * 1024
+        if wk - week_ > 512:
+            wk -= 1024
+        elif wk - week_ < -512:
+            wk += 1024
+        return wk
 
     def sys2str(self, sys: uGNSS):
         """Convert system enum to string."""
@@ -840,6 +853,12 @@ class rtcm(cssr, rtcmUtil):
         self.rcv_type = ""
         self.firm_ver = "unknown"
         self.rcv_serial = ""
+        self.ant_height = 0.0
+        self.leaps = -1
+        self.mjd = 0
+        self.msm_sigs = {}
+        self._msm_rsig_cache = {}
+        self._msm_freq_cache = {}
 
         self.antc = {}
         self.integ = Integrity()
@@ -974,14 +993,14 @@ class rtcm(cssr, rtcmUtil):
 
     def checksum(self, msg, k, maxlen=0):
         """Check the checksum of the message."""
-        len_ = st.unpack_from('>H', msg, k+1)[0] & 0x3ff
-        if len_ < 6:
+        if (msg[k+1] & 0xFC) != 0:
             return False
-        if maxlen > 0 and k+len_ >= maxlen:
+        len_ = ((msg[k+1] & 0x03) << 8) | msg[k+2]
+        if len_ < 2 or k + len_ + 6 > len(msg):
             return False
-        cs = Crc24LteA.calc(msg[k:k+len_+6])
+        cs = _crc24q(msg, k, len_ + 6)
         if self.monlevel > 0 and cs != 0:
-            msgtype = (st.unpack_from('>H', msg, k+3)[0] >> 4) & 0xfff
+            msgtype = (msg[k+3] << 4) | (msg[k+4] >> 4)
             print(f"checksum error: len={len_} msgtype={msgtype}")
         self.len = len_
         self.dlen = len_+6
@@ -2286,14 +2305,14 @@ class rtcm(cssr, rtcmUtil):
         """Decode MSM message."""
         sys, msm = self.msmtype(self.msgtype)
 
-        self.refid, tow_, self.mi, self.iods = bs.unpack_from(
-            'u12u30u1u3', msg, i)
+        self.refid, tow_, self.mi, self.iods = _bs_compile('u12u30u1u3').unpack_from(
+            msg, i)
         i += 53
         self.time, self.tow = self.decode_msm_time(sys, self.week, tow_)
 
-        csi, eci, si, smi = bs.unpack_from('u2u2u1u3', msg, i)
+        csi, eci, si, smi = _bs_compile('u2u2u1u3').unpack_from(msg, i)
         i += 8
-        svmask, sigmask = bs.unpack_from('u64u32', msg, i)
+        svmask, sigmask = _bs_compile('u64u32').unpack_from(msg, i)
         i += 96
 
         if sys == uGNSS.QZS:
@@ -2303,169 +2322,199 @@ class rtcm(cssr, rtcmUtil):
         else:
             ofst = 1
 
-        prn, self.nsat = self.decode_mask(svmask, 64, ofst)
-        sig, self.nsig = self.decode_mask(sigmask, 32)
-        sz = self.nsat*self.nsig
+        prn = [k + ofst for k in range(64) if (svmask >> (63 - k)) & 1]
+        sig = [k + 1 for k in range(32) if (sigmask >> (31 - k)) & 1]
+        nsat = len(prn)
+        nsig = len(sig)
+        self.nsat = nsat
+        self.nsig = nsig
+        sz = nsat * nsig
 
         if sz > 64:
-            return -1
+            return i, None
+        if sz == 0:
+            return i, None
+
+        cm_all = _bs_compile(f'u{sz}').unpack_from(msg, i)[0]
+        i += sz
+        mask_nsig = (1 << nsig) - 1
+        sig_n_list = []
+        sig_idx_list = []
         ncell = 0
-        self.sig_n = []
-        for k in range(self.nsat):
-            cellmask = bs.unpack_from('u'+str(self.nsig), msg, i)[0]
-            i += self.nsig
-            sig_, nsig_ = self.decode_mask(cellmask, self.nsig, 0)
-            sig_n = [sig[i] for i in sig_]
-            self.sig_n += [sig_n]
-            ncell += nsig_
+        for k in range(nsat):
+            cm = (cm_all >> (sz - (k + 1) * nsig)) & mask_nsig
+            idxs = [j for j in range(nsig) if (cm >> (nsig - 1 - j)) & 1]
+            sig_idx_list.append(idxs)
+            sig_n_list.append([sig[j] for j in idxs])
+            ncell += len(idxs)
+        self.sig_n = sig_n_list
 
-        r = np.zeros(self.nsat)
-        pr = np.ones(ncell)*np.nan
-        cp = np.ones(ncell)*np.nan
-        lock = np.zeros(ncell, dtype=int)
-        half = np.zeros(ncell, dtype=int)
-        cnr = np.zeros(ncell)
-        rrf = np.zeros(ncell)
-
-        ex = np.zeros(self.nsat, dtype=int)
-        rr = np.zeros(self.nsat)
-
-        rms = rCST.CLIGHT*1e-3
+        rms = rCST.CLIGHT * 1e-3
+        clight = rCST.CLIGHT
+        r = [0.0] * nsat
+        ex = (0,) * nsat
+        rr_raw = (0,) * nsat
 
         # satellite part
-        if msm >= 1 and msm <= 3:
-            for k in range(self.nsat):
-                v = bs.unpack_from('u10', msg, i)[0]
-                if v != 2**10-1:
-                    r[k] = v*rms
-                i += 10
+        if 1 <= msm <= 3:
+            r_int = _bs_compile('u10' * nsat).unpack_from(msg, i)
+            i += 10 * nsat
+            for k in range(nsat):
+                v = r_int[k]
+                if v != 1023:
+                    r[k] = v * rms
         else:
-            for k in range(self.nsat):
-                v = bs.unpack_from('u8', msg, i)[0]
-                if v != 2**8-1:
-                    r[k] = v*rms
-                i += 8
+            r_int = _bs_compile('u8' * nsat).unpack_from(msg, i)
+            i += 8 * nsat
             if msm == 5 or msm == 7:
-                for k in range(self.nsat):
-                    ex[k] = bs.unpack_from('u4', msg, i)[0]
-                    i += 4
-            for k in range(self.nsat):
-                if r[k] != 0.0:
-                    r[k] += bs.unpack_from('u10', msg, i)[0]*rCST.P2_10*rms
-                i += 10
+                ex = _bs_compile('u4' * nsat).unpack_from(msg, i)
+                i += 4 * nsat
+            r_mod = _bs_compile('u10' * nsat).unpack_from(msg, i)
+            i += 10 * nsat
+            for k in range(nsat):
+                v = r_int[k]
+                if v != 255:
+                    r[k] = (v + r_mod[k] * rCST.P2_10) * rms
             if msm == 5 or msm == 7:
-                for k in range(self.nsat):
-                    v = bs.unpack_from('s14', msg, i)[0]
-                    i += 14
-                    rr[k] = self.sval(v, 14, 1.0)
+                rr_raw = _bs_compile('s14' * nsat).unpack_from(msg, i)
+                i += 14 * nsat
 
         # signal part
-        if msm != 2:
-            sz = 15 if msm < 6 else 20
-            scl = rCST.P2_24 if msm < 6 else rCST.P2_29
-            for k in range(ncell):
-                pr_ = bs.unpack_from('s'+str(sz), msg, i)[0]
-                i += sz
-                pr[k] = self.sval(pr_, sz, scl*rms)
+        has_pr = (msm != 2) and ncell > 0
+        has_cp = (msm > 1) and ncell > 0
+        has_cn = (msm > 3) and ncell > 0
+        has_dop = (msm in (5, 7)) and ncell > 0
 
-        if msm > 1:
-            sz = 22 if msm < 6 else 24
-            scl = rCST.P2_29 if msm < 6 else rCST.P2_31
-            for k in range(ncell):
-                cp_ = bs.unpack_from('s'+str(sz), msg, i)[0]
-                i += sz
-                cp[k] = self.sval(cp_, sz, scl*rms)
-
-            sz = 4 if msm < 6 else 10
-            for k in range(ncell):
-                lock[k] = bs.unpack_from('u'+str(sz), msg, i)[0]
-                i += sz
-
-            for k in range(ncell):
-                half[k] = bs.unpack_from('u1', msg, i)[0]
-                i += 1
-
-        if msm > 3:
-            sz = 6 if msm < 6 else 10
-            scl = 1.0 if msm < 6 else 0.0625
-            for k in range(ncell):
-                cnr[k] = bs.unpack_from('u'+str(sz), msg, i)[0]*scl
-                i += sz
-
-        if msm == 5 or msm == 7:
-            for k in range(ncell):
-                v = bs.unpack_from('s15', msg, i)[0]
-                i += 15
-                rrf[k] = self.sval(v, 15, 1e-4)
+        if has_pr:
+            pr_sz = 15 if msm < 6 else 20
+            pr_inv = -(1 << (pr_sz - 1))
+            pr_scl = (rCST.P2_24 if msm < 6 else rCST.P2_29) * rms
+            pr_raw = _bs_compile(('s' + str(pr_sz)) * ncell).unpack_from(msg, i)
+            i += pr_sz * ncell
+        if has_cp:
+            cp_sz = 22 if msm < 6 else 24
+            cp_inv = -(1 << (cp_sz - 1))
+            cp_scl = (rCST.P2_29 if msm < 6 else rCST.P2_31) * rms
+            cp_raw = _bs_compile(('s' + str(cp_sz)) * ncell).unpack_from(msg, i)
+            i += cp_sz * ncell
+            lk_sz = 4 if msm < 6 else 10
+            lock_raw = _bs_compile(('u' + str(lk_sz)) * ncell).unpack_from(msg, i)
+            i += lk_sz * ncell
+            half_raw = _bs_compile('u1' * ncell).unpack_from(msg, i)
+            i += ncell
+        if has_cn:
+            cn_sz = 6 if msm < 6 else 10
+            cn_scl = 1.0 if msm < 6 else 0.0625
+            cn_raw = _bs_compile(('u' + str(cn_sz)) * ncell).unpack_from(msg, i)
+            i += cn_sz * ncell
+        if has_dop:
+            rrf_raw = _bs_compile('s15' * ncell).unpack_from(msg, i)
+            i += 15 * ncell
 
         obs = Obs()
         obs.time = self.time
 
-        obs.P = np.zeros((self.nsat, self.nsig), dtype=np.float64)
-        obs.L = np.zeros((self.nsat, self.nsig), dtype=np.float64)
-        obs.S = np.zeros((self.nsat, self.nsig), dtype=np.float64)
-        obs.D = np.zeros((self.nsat, self.nsig), dtype=np.float64)
-        obs.lli = np.zeros((self.nsat, self.nsig), dtype=np.int32)
-        obs.sat = np.zeros(self.nsat, dtype=np.int32)
+        P = np.zeros((nsat, nsig), dtype=np.float64)
+        L = np.zeros((nsat, nsig), dtype=np.float64)
+        S = np.zeros((nsat, nsig), dtype=np.float64)
+        D = np.zeros((nsat, nsig), dtype=np.float64)
+        lli_arr = np.zeros((nsat, nsig), dtype=np.int32)
+        sat_arr = np.zeros(nsat, dtype=np.int32)
 
-        obs.sig = {}
-        obs.sig[sys] = {}
-        obs.sig[sys][uTYP.C] = []
-        obs.sig[sys][uTYP.L] = []
-        obs.sig[sys][uTYP.S] = []
+        rsig_cache = self._msm_rsig_cache
+        freq_cache = self._msm_freq_cache
+        sig_t = _MSM_SIG_TBL[sys]
+        c_sigs, l_sigs, s_sigs = [], [], []
+        sig_freqs = []
+        is_glo = (sys == uGNSS.GLO)
         for sig_ in sig:
-            obs.sig[sys][uTYP.C].append(self.msm2rsig(sys, uTYP.C, sig_))
-            obs.sig[sys][uTYP.L].append(self.msm2rsig(sys, uTYP.L, sig_))
-            obs.sig[sys][uTYP.S].append(self.msm2rsig(sys, uTYP.S, sig_))
-
-        ofst = 0
-        for k in range(self.nsat):
-            sat_ = prn2sat(sys, prn[k])
-            nsig_ = len(self.sig_n[k])
-
-            pr_ = np.zeros(self.nsig, dtype=np.float64)
-            cp_ = np.zeros(self.nsig, dtype=np.float64)
-            ll_ = np.zeros(self.nsig, dtype=np.int32)
-            hf_ = np.zeros(self.nsig, dtype=np.int32)
-            cn_ = np.zeros(self.nsig, dtype=np.float64)
-
-            fcn = 0
-            if sys == uGNSS.GLO:
-                if ex[k] <= 13:
-                    fcn = ex[k]-7
-
-            for j, sig_ in enumerate(self.sig_n[k]):
-                idx = sig.index(sig_)
-                if sys != uGNSS.GLO:
-                    freq = obs.sig[sys][uTYP.C][idx].frequency()
+            usig = sig_t.get(sig_)
+            if usig is None:
+                c_sig = l_sig = s_sig = rSigRnx()
+                freq = 0.0
+            else:
+                k_c = (sys, uTYP.C, sig_)
+                c_sig = rsig_cache.get(k_c)
+                if c_sig is None:
+                    c_sig = rSigRnx(sys, uTYP.C, usig)
+                    rsig_cache[k_c] = c_sig
+                k_l = (sys, uTYP.L, sig_)
+                l_sig = rsig_cache.get(k_l)
+                if l_sig is None:
+                    l_sig = rSigRnx(sys, uTYP.L, usig)
+                    rsig_cache[k_l] = l_sig
+                k_s = (sys, uTYP.S, sig_)
+                s_sig = rsig_cache.get(k_s)
+                if s_sig is None:
+                    s_sig = rSigRnx(sys, uTYP.S, usig)
+                    rsig_cache[k_s] = s_sig
+                if is_glo:
+                    freq = 0.0
                 else:
-                    freq = obs.sig[sys][uTYP.C][idx].frequency(fcn)
+                    freq = freq_cache.get((sys, usig))
+                    if freq is None:
+                        freq = c_sig.frequency()
+                        freq_cache[(sys, usig)] = freq
+            c_sigs.append(c_sig)
+            l_sigs.append(l_sig)
+            s_sigs.append(s_sig)
+            sig_freqs.append(freq)
 
-                pr_[idx] = pr[j+ofst]+r[k]
-                cp_[idx] = (cp[j+ofst]+r[k])*freq/rCST.CLIGHT
-                cn_[idx] = cnr[j+ofst]
-                ll_[idx] = lock[j+ofst]
-                hf_[idx] = half[j+ofst]
+        obs.sig = {sys: {uTYP.C: c_sigs, uTYP.L: l_sigs, uTYP.S: s_sigs}}
 
-            ofst += nsig_
+        lock_map = self.lock
+        ofst = 0
+        for k in range(nsat):
+            sat_ = prn2sat(sys, prn[k])
+            sat_arr[k] = sat_
+            rk = r[k]
+            rk_valid = (rk != 0.0)
+            idxs = sig_idx_list[k]
+            nsig_k = len(idxs)
+            rr_k = rr_raw[k] if has_dop else -8192
 
-            obs.P[k, :] = pr_
-            obs.L[k, :] = cp_
-            obs.S[k, :] = cn_
-            obs.sat[k] = sat_
+            if is_glo:
+                fcn = ex[k] - 7 if ex[k] <= 13 else 0
 
-            if sat_ in self.lock:
-                for j, ll in enumerate(ll_):
-                    if sig[j] not in self.sig_n:
-                        continue
-                    idx = sig.index(sig[j])
-                    ll_p = self.lock[sat_][j]
-                    if (ll == 0 & ll_p != 0) | ll < ll_p:
-                        obs.lli[k, idx] |= 1
-                    if hf_[j] > 0:
-                        obs.lli[k, idx] |= 3
+            for j in range(nsig_k):
+                idx = idxs[j]
+                c_pos = ofst + j
+                sig_id = sig[idx]
+                freq = c_sigs[idx].frequency(fcn) if is_glo else sig_freqs[idx]
 
-            self.lock[sat_] = ll_
+                if has_pr and rk_valid:
+                    v_pr = pr_raw[c_pos]
+                    if v_pr != pr_inv:
+                        P[k, idx] = rk + v_pr * pr_scl
+
+                if has_cp and rk_valid and freq > 0.0:
+                    v_cp = cp_raw[c_pos]
+                    if v_cp != cp_inv:
+                        L[k, idx] = (rk + v_cp * cp_scl) * freq / clight
+                        ll = lock_raw[c_pos]
+                        hf = half_raw[c_pos]
+                        lk_key = (sat_, sig_id)
+                        ll_p = lock_map.get(lk_key)
+                        slip = 1 if (ll == 0 or (ll_p is not None and ll < ll_p)) else 0
+                        lli_arr[k, idx] = slip | (2 if hf > 0 else 0)
+                        lock_map[lk_key] = ll
+
+                if has_cn:
+                    S[k, idx] = cn_raw[c_pos] * cn_scl
+
+                if has_dop and rr_k != -8192 and freq > 0.0:
+                    v_rrf = rrf_raw[c_pos]
+                    if v_rrf != -16384:
+                        D[k, idx] = -(rr_k + v_rrf * 1e-4) * freq / clight
+
+            ofst += nsig_k
+
+        obs.P = P
+        obs.L = L
+        obs.S = S
+        obs.D = D
+        obs.lli = lli_arr
+        obs.sat = sat_arr
 
         return i, obs
 
@@ -2474,7 +2523,7 @@ class rtcm(cssr, rtcmUtil):
         self.refid, nc = bs.unpack_from('u12u8', msg, i)
         i += 20
         j = 7
-        self.ant_desc = msg[j:j+nc].decode()
+        self.ant_desc = bytes(msg[j:j+nc]).decode('ascii', errors='replace')
         i += 8*nc
         self.ant_id = bs.unpack_from('u8', msg, i)[0]
         i += 8
@@ -2483,26 +2532,26 @@ class rtcm(cssr, rtcmUtil):
             nc = bs.unpack_from('u8', msg, i)[0]
             i += 8
             j += 1
-            self.ant_serial = msg[j:j+nc].decode()
+            self.ant_serial = bytes(msg[j:j+nc]).decode('ascii', errors='replace')
             i += 8*nc
             j += nc
         if self.msgtype == 1033:
             nc = bs.unpack_from('u8', msg, i)[0]
             i += 8
             j += 1
-            self.rcv_type = msg[j:j+nc].decode()
+            self.rcv_type = bytes(msg[j:j+nc]).decode('ascii', errors='replace')
             i += 8*nc
             j += nc
             nc = bs.unpack_from('u8', msg, i)[0]
             i += 8
             j += 1
-            self.firm_ver = msg[j:j+nc].decode()
+            self.firm_ver = bytes(msg[j:j+nc]).decode('ascii', errors='replace')
             i += 8*nc
             j += nc
             nc = bs.unpack_from('u8', msg, i)[0]
             i += 8
             j += 1
-            self.rcv_serial = msg[j:j+nc].decode()
+            self.rcv_serial = bytes(msg[j:j+nc]).decode('ascii', errors='replace')
             i += 8*nc
             j += nc
 
@@ -2537,6 +2586,21 @@ class rtcm(cssr, rtcmUtil):
             i += 16
         return i
 
+    def decode_sys_param(self, msg, i):
+        """Decode RTCM System Parameters message (MT 1013)."""
+        self.refid, mjd, sod, nmsg, leaps = bs.unpack_from(
+            'u12u16u17u5u8', msg, i)
+        i += 58 + 29 * nmsg
+        self.mjd = mjd
+        self.leaps = leaps
+        if mjd >= 44244:
+            days = mjd - 44244
+            sec_in_week = (days % 7) * 86400 + sod + leaps
+            gps_week = days // 7 + (1 if sec_in_week >= 604800 else 0)
+            if self.week <= 0:
+                self.week = gps_week
+        return i
+
     def decode_glo_bias(self, msg, i):
         """Decode RTCM GLONASS code-phase bias message."""
         self.refid, cb, _, sigmask = bs.unpack_from('u12u1u3u4', msg, i)
@@ -2566,8 +2630,8 @@ class rtcm(cssr, rtcmUtil):
 
         eph = Eph()
         eph.sat = prn2sat(uGNSS.GPS, prn)
-        eph.week = week
-        eph.sva = sva
+        eph.week = self.adjustweek(week, self.time)
+        eph.sva = _URAI_SVA[sva]
         eph.code = code
         eph.idot = idot*rCST.P2_43*rCST.SC2RAD
         eph.iode = iode
@@ -2593,13 +2657,17 @@ class rtcm(cssr, rtcmUtil):
         eph.OMGd = OMGd*rCST.P2_43*rCST.SC2RAD
         eph.tgd = tgd*rCST.P2_31
         eph.svh = svh
-        eph.flag = flag
+        eph.l2p = flag
         eph.fit = fit
 
-        eph.week = self.adjustweek(eph.week, self.time)
+        wk_toc = eph.week
+        if toc - eph.toes > 302400.0:
+            wk_toc -= 1
+        elif toc - eph.toes < -302400.0:
+            wk_toc += 1
 
         eph.toe = gpst2time(eph.week, eph.toes)
-        eph.toc = gpst2time(eph.week, toc)
+        eph.toc = gpst2time(wk_toc, toc)
         eph.tot = self.time
         eph.A = sqrtA*sqrtA
         eph.mode = 0
@@ -2614,16 +2682,16 @@ class rtcm(cssr, rtcmUtil):
         i += 12
         bn, P2, tb = bs.unpack_from('u1u1u7', msg, i)
         i += 9
-        xd, x, xdd = bs.unpack_from('s24s27s5', msg, i)
+        xd, x, xdd = bs.unpack_from('u24u27u5', msg, i)
         i += 56
-        yd, y, ydd = bs.unpack_from('s24s27s5', msg, i)
+        yd, y, ydd = bs.unpack_from('u24u27u5', msg, i)
         i += 56
-        zd, z, zdd = bs.unpack_from('s24s27s5', msg, i)
+        zd, z, zdd = bs.unpack_from('u24u27u5', msg, i)
         i += 56
-        P3, gamn, P, ln, taun, dtaun = bs.unpack_from('u1s11u2u1s22s5', msg, i)
+        P3, gamn, P, ln, taun, dtaun = bs.unpack_from('u1u11u2u1u22u5', msg, i)
         i += 42
         En, P4, Ft, Nt, M, ad, Na, tauc, N4, taugps, ln = bs.unpack_from(
-            'u5u1u4u11u2u1u11s32u5s22u1', msg, i)
+            'u5u1u4u11u2u1u11u32u5u22u1', msg, i)
         i += 102
 
         geph = Geph()
@@ -2633,25 +2701,31 @@ class rtcm(cssr, rtcmUtil):
 
         geph.frq = frq-7
         tk_s *= 30.0
-        geph.vel[0] = xd*rCST.P2_20*1e3
-        geph.pos[0] = x*rCST.P2_11*1e3
-        geph.acc[0] = xdd*rCST.P2_30*1e3
-        geph.vel[1] = xd*rCST.P2_20*1e3
-        geph.pos[1] = x*rCST.P2_11*1e3
-        geph.acc[1] = xdd*rCST.P2_30*1e3
-        geph.vel[2] = xd*rCST.P2_20*1e3
-        geph.pos[2] = x*rCST.P2_11*1e3
-        geph.acc[2] = xdd*rCST.P2_30*1e3
-        geph.gamn = gamn*rCST.P2_40
-        geph.taun = taun*rCST.P2_30
-        geph.dtaun = dtaun*rCST.P2_30
+        geph.vel[0] = _ints(xd, 24)*rCST.P2_20*1e3
+        geph.pos[0] = _ints(x, 27)*rCST.P2_11*1e3
+        geph.acc[0] = _ints(xdd, 5)*rCST.P2_30*1e3
+        geph.vel[1] = _ints(yd, 24)*rCST.P2_20*1e3
+        geph.pos[1] = _ints(y, 27)*rCST.P2_11*1e3
+        geph.acc[1] = _ints(ydd, 5)*rCST.P2_30*1e3
+        geph.vel[2] = _ints(zd, 24)*rCST.P2_20*1e3
+        geph.pos[2] = _ints(z, 27)*rCST.P2_11*1e3
+        geph.acc[2] = _ints(zdd, 5)*rCST.P2_30*1e3
+        geph.gamn = _ints(gamn, 11)*rCST.P2_40
+        geph.taun = _ints(taun, 22)*rCST.P2_30
+        geph.dtaun = _ints(dtaun, 5)*rCST.P2_30
+        geph.tau_c = _ints(tauc, 32)*rCST.P2_31
+        geph.tau_gps = _ints(taugps, 22)*rCST.P2_30
         geph.age = En
+        geph.sva = Ft
 
         geph.sat = prn2sat(uGNSS.GLO, prn)
         geph.svh = bn
         geph.iode = tb & 0x7F
 
-        week, tow = time2gpst(self.time)
+        tref = self.time
+        if tref.time == 0 and self.week > 0:
+            tref = gpst2time(self.week, 0.0)
+        week, tow = time2gpst(tref)
         tod = tow % 86400.0
         tow -= tod
         tof = tk_h*3600.0+tk_m*60.0+tk_s-10800.0
@@ -2670,6 +2744,7 @@ class rtcm(cssr, rtcmUtil):
 
         # b7-8: M, b6: P4, b5: P3, b4: P2, b2-3: P1, b0-1: P
         geph.status = M << 7 | P4 << 6 | P3 << 5 | P2 << 4 | P1 << 2 | P
+        geph.flag = geph.status
 
         return i, geph
 
@@ -2696,9 +2771,9 @@ class rtcm(cssr, rtcmUtil):
 
         eph = Eph()
         eph.sat = prn2sat(uGNSS.GAL, prn)
-        eph.week = week
+        eph.week = week + 1024
         eph.iode = iodnav
-        eph.sva = sisa
+        eph.sva = _sisa2sva(sisa)
         eph.idot = idot*rCST.P2_43*rCST.SC2RAD
         toc *= 60.0
 
@@ -2723,20 +2798,26 @@ class rtcm(cssr, rtcmUtil):
         eph.tgd = tgd*rCST.P2_32
         if self.msgtype == 1046:
             eph.tgd_b = tgd2*rCST.P2_32
+            eph.svh = (hs << 7) | (dvs << 6) | (hs1 << 1) | dvs1
+            eph.code = (1 << 0) | (1 << 2) | (1 << 9)
+            eph.mode = 0
+        else:
+            eph.tgd_b = 0.0
+            eph.svh = (hs << 4) | (dvs << 3)
+            eph.code = (1 << 1) | (1 << 8)
+            eph.mode = 1
 
-        eph.week = self.adjustweek(eph.week, self.time)
+        wk_toc = eph.week
+        if toc - eph.toes > 302400.0:
+            wk_toc -= 1
+        elif toc - eph.toes < -302400.0:
+            wk_toc += 1
 
         eph.toe = gpst2time(eph.week, eph.toes)
-        eph.toc = gpst2time(eph.week, toc)
+        eph.toc = gpst2time(wk_toc, toc)
         eph.tot = self.time
         eph.A = sqrtA*sqrtA
-        eph.svh = (hs << 7)+(dvs << 6)
-        if self.msgtype == 1046:
-            eph.svh |= (hs1 << 1)+(dvs1)
-        eph.code = (1 << 0)+(1 << 2)+(1 << 9)
         eph.iodc = eph.iode
-
-        eph.mode = 0 if self.msgtype == 1046 else 1
 
         return i, eph
 
@@ -2780,20 +2861,24 @@ class rtcm(cssr, rtcmUtil):
         eph.idot = idot*rCST.P2_43*rCST.SC2RAD
         eph.code = l2c
 
-        eph.week = week
-        eph.sva = sva
+        eph.week = self.adjustweek(week, self.time)
+        eph.sva = _URAI_SVA[sva]
         eph.svh = svh
         eph.tgd = tgd*rCST.P2_31
         eph.iodc = iodc
         eph.fit = fit
+        eph.l2p = 1
 
-        eph.week = self.adjustweek(eph.week, self.time)
+        wk_toc = eph.week
+        if toc - eph.toes > 302400.0:
+            wk_toc -= 1
+        elif toc - eph.toes < -302400.0:
+            wk_toc += 1
 
         eph.toe = gpst2time(eph.week, eph.toes)
-        eph.toc = gpst2time(eph.week, toc)
+        eph.toc = gpst2time(wk_toc, toc)
         eph.tot = self.time
         eph.A = sqrtA*sqrtA
-        eph.flag = 1
         eph.mode = 0
 
         return i, eph
@@ -2806,8 +2891,8 @@ class rtcm(cssr, rtcmUtil):
         i += 5+17+11+22+24
         aodc, crs, deln, M0, cuc = bs.unpack_from('u5s18s16s32s18', msg, i)
         i += 5+18+16+32+18
-        e, cus, Asq, toe, cic = bs.unpack_from('u32s16u32u17s18', msg, i)
-        i += 32+16+32+17+18
+        e, cus, Asq, toe, cic = bs.unpack_from('u32s18u32u17s18', msg, i)
+        i += 32+18+32+17+18
         Omg0, cis, i0, crc, omg = bs.unpack_from('s32s18s32s18s32', msg, i)
         i += 32+18+32+18+32
         OMGd, tgd1, tgd2, svh = bs.unpack_from('s24s10s10u1', msg, i)
@@ -2816,11 +2901,11 @@ class rtcm(cssr, rtcmUtil):
         eph = Eph()
         eph.sat = prn2sat(uGNSS.BDS, prn)
         eph.week = week
-        eph.sva = ura
+        eph.sva = _URAI_SVA[ura]
         eph.idot = idot*rCST.P2_43*rCST.SC2RAD
         eph.iode = aode
         toc *= 8.0
-        eph.af2 = af0*rCST.P2_66
+        eph.af2 = af2*rCST.P2_66
         eph.af1 = af1*rCST.P2_50
         eph.af0 = af0*rCST.P2_33
         eph.iodc = aodc
@@ -2843,8 +2928,14 @@ class rtcm(cssr, rtcmUtil):
         eph.tgd_b = tgd2*1e-10
         eph.svh = svh
 
+        wk_toc = eph.week
+        if toc - eph.toes > 302400.0:
+            wk_toc -= 1
+        elif toc - eph.toes < -302400.0:
+            wk_toc += 1
+
         eph.toe = bdt2gpst(bdt2time(eph.week, eph.toes))
-        eph.toc = bdt2gpst(bdt2time(eph.week, toc))
+        eph.toc = bdt2gpst(bdt2time(wk_toc, toc))
         eph.tot = self.time
         eph.A = sqrtA*sqrtA
         eph.mode = 0
@@ -2868,11 +2959,11 @@ class rtcm(cssr, rtcmUtil):
 
         eph = Eph()
         eph.sat = prn2sat(uGNSS.IRN, prn)
-        eph.week = week
+        eph.week = self.adjustweek(week, self.time)
         eph.af0 = af0*rCST.P2_31
         eph.af1 = af1*rCST.P2_43
-        eph.af2 = af0*rCST.P2_55
-        eph.sva = ura
+        eph.af2 = af2*rCST.P2_55
+        eph.sva = _URAI_SVA[ura]
         toc *= 16.0
         eph.tgd = tgd*rCST.P2_31
         eph.deln = deln*rCST.P2_41*rCST.SC2RAD
@@ -2894,10 +2985,14 @@ class rtcm(cssr, rtcmUtil):
         eph.OMGd = OMGd*rCST.P2_41*rCST.SC2RAD
         eph.i0 = i0*rCST.P2_31*rCST.SC2RAD
 
-        eph.week = self.adjustweek(eph.week, self.time)
+        wk_toc = eph.week
+        if toc - eph.toes > 302400.0:
+            wk_toc -= 1
+        elif toc - eph.toes < -302400.0:
+            wk_toc += 1
 
         eph.toe = gpst2time(eph.week, eph.toes)
-        eph.toc = gpst2time(eph.week, toc)
+        eph.toc = gpst2time(wk_toc, toc)
         eph.tot = self.time
         eph.A = sqrtA*sqrtA
         eph.iodc = eph.iode
@@ -2932,8 +3027,8 @@ class rtcm(cssr, rtcmUtil):
         seph.acc[0] = ax*0.0000125
         seph.acc[1] = ay*0.0000125
         seph.acc[2] = az*0.0000625
-        seph.af0 = af0*self.P2_31
-        seph.af1 = af1*self.P2_40
+        seph.af0 = af0*rCST.P2_31
+        seph.af1 = af1*rCST.P2_40
         week, tow = time2gpst(self.time)
         tod = (tow//86400)*86400
         seph.t0 = gpst2time(week, toc+tod)
@@ -3965,9 +4060,25 @@ class rtcm(cssr, rtcmUtil):
             elif self.msgtype in (1005, 1006, 1032):
                 self.subtype = sRTCM.ANT_POS
                 i = self.decode_sta_pos(msg, i)
+            elif self.msgtype == 1013:
+                self.subtype = sRTCM.SYS_PARAM
+                i = self.decode_sys_param(msg, i)
             elif self.msgtype == 1230:
                 self.subtype = sRTCM.GLO_BIAS
                 i = self.decode_glo_bias(msg, i)
+            elif self.is_msmtype(self.msgtype):
+                sys, _ = self.msmtype(self.msgtype)
+                sigmask = _bs_compile('u32').unpack_from(msg, i + 53 + 8 + 64)[0]
+                s_set = self.msm_sigs.get(sys)
+                if s_set is None:
+                    s_set = set()
+                    self.msm_sigs[sys] = s_set
+                sig_t = _MSM_SIG_TBL[sys]
+                for k in range(32):
+                    if (sigmask >> (31 - k)) & 1:
+                        usig = sig_t.get(k + 1)
+                        if usig is not None:
+                            s_set.add(usig)
             return i, obs, eph, geph, seph
 
         self.subtype = subtype
@@ -4012,6 +4123,9 @@ class rtcm(cssr, rtcmUtil):
         elif self.msgtype in (1005, 1006, 1032):
             self.subtype = sRTCM.ANT_POS
             i = self.decode_sta_pos(msg, i)
+        elif self.msgtype == 1013:
+            self.subtype = sRTCM.SYS_PARAM
+            i = self.decode_sys_param(msg, i)
         elif self.msgtype == 1230:
             self.subtype = sRTCM.GLO_BIAS
             i = self.decode_glo_bias(msg, i)
