@@ -1146,33 +1146,62 @@ class rnxenc:
         ep = time2epoch(obs.time)
         nsat = len(obs.sat)
         nsig = obs.P.shape[1]
-        fh.write("> {:4d} {:02d} {:02d} {:02d} {:02d} {:010.7f}".
-                 format(int(ep[0]), int(ep[1]), int(ep[2]),
-                        int(ep[3]), int(ep[4]), ep[5]))
-        fh.write("  {:1d}{:3d}\n".format(0, nsat))
+        blank16 = "                "
+        lines = [
+            f"> {int(ep[0]):4d} {int(ep[1]):02d} {int(ep[2]):02d} "
+            f"{int(ep[3]):02d} {int(ep[4]):02d} {ep[5]:010.7f}  0{nsat:3d}\n"
+        ]
+
+        P_rows = obs.P.tolist()
+        L_rows = obs.L.tolist()
+        D_rows = obs.D.tolist() if obs.D is not None else None
+        S_rows = obs.S.tolist()
+        lli_rows = obs.lli.tolist()
+        sats = obs.sat.tolist() if hasattr(obs.sat, 'tolist') else obs.sat
+        sig_tab = self.sig_tab
+        rng_sig = range(nsig)
 
         for k in range(nsat):
-            sys, prn = sat2prn(obs.sat[k])
-            fh.write("{:3s}".format(sat2id(obs.sat[k])))
-            for i in range(nsig):
-                ssi = min(max(int(obs.S[k][i]/6), 1), 9)
-                lli = obs.lli[k][i]
-                fh.write("{:14s}{:2s}".format(
-                    self.sval(obs.P[k][i]), ""))
+            sat = sats[k]
+            sys, _ = sat2prn(sat)
+            st_sys = sig_tab[sys]
+            has_d = uTYP.D in st_sys
+            has_s = uTYP.S in st_sys
+            P_k = P_rows[k]
+            L_k = L_rows[k]
+            D_k = D_rows[k] if has_d else None
+            S_k = S_rows[k]
+            lli_k = lli_rows[k]
 
-                fh.write("{:14s}".format(self.sval(obs.L[k][i])))
-                if obs.L[k][i] == 0.0:
-                    fh.write("{:2s}".format(""))
+            row = [f"{sat2id(sat):3s}"]
+            append = row.append
+            for i in rng_sig:
+                pv = P_k[i]
+                append(f"{pv:14.3f}  " if pv != 0.0 else blank16)
+
+                lv = L_k[i]
+                if lv == 0.0:
+                    append(blank16)
                 else:
-                    fh.write("{:1d}{:1d}".format(lli, ssi))
+                    ssi = int(S_k[i] / 6)
+                    if ssi < 1:
+                        ssi = 1
+                    elif ssi > 9:
+                        ssi = 9
+                    append(f"{lv:14.3f}{lli_k[i]:1d}{ssi:1d}")
 
-                if uTYP.D in self.sig_tab[sys]:
-                    fh.write("{:14s}{:2s}".format(self.sval(obs.D[k][i]), ""))
+                if has_d:
+                    dv = D_k[i]
+                    append(f"{dv:14.3f}  " if dv != 0.0 else blank16)
 
-                if uTYP.S in self.sig_tab[sys]:
-                    fh.write("{:14s}{:2s}".format(self.sval(obs.S[k][i]), ""))
+                if has_s:
+                    sv = S_k[i]
+                    append(f"{sv:14.3f}  " if sv != 0.0 else blank16)
 
-            fh.write("\n")
+            append("\n")
+            lines.append("".join(row))
+
+        fh.write("".join(lines))
 
     def rnx_nav_body(self, eph=None, fh=None):
         """Write RINEX navigation message to file."""
