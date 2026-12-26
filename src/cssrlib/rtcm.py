@@ -549,12 +549,16 @@ class rtcmUtil:
         """Convert RTCM SSR message type to sCType."""
         return self.ssrtype_t[s]
 
-    def sct2mt(self, sct: sCType, sys: uGNSS = uGNSS.NONE):
+    def sct2mt(self, sct: sCType, sys: uGNSS = uGNSS.NONE, draft: bool = True):
         """Convert sCType to RTCM SSR message type."""
+        fallback = -1
         for k, v in self.ssrtype_t.items():
             if v[0] == sys and v[1] == sct:
-                return k
-        return -1
+                if draft and (41 <= k <= 100 or 1057 <= k <= 1062):
+                    return k
+                if fallback < 0:
+                    fallback = k
+        return fallback
 
     def get_ssr_sys(self, msgtype):
         """Get system from ssr message type."""
@@ -3993,13 +3997,18 @@ class rtcm(cssr, rtcmUtil):
         flag_t = {}
         sat_e = []
         for sys_ in sys_t:
+            if sys_ not in self.integ.sys_tbl:
+                return
+            if i + 66 > len(msg)*8:
+                return
             sys = self.integ.sys_tbl[sys_]
             mask_sat, iod_sys[sys] = bs.unpack_from('u64u2', msg, i)
             i += 66
             svid_t, _ = self.decode_mask(mask_sat, 64)
-            sys = self.integ.sys_tbl[sys_]
             flag_t[sys] = {}
             for svid in svid_t:
+                if i + 2 > len(msg)*8:
+                    return
                 sat = self.svid2sat(sys, svid)
                 flag_t[sys][sat] = bs.unpack_from('u2', msg, i)[0]
                 i += 2
@@ -4026,6 +4035,8 @@ class rtcm(cssr, rtcmUtil):
 
     def decode(self, msg, subtype=None, scanmode=False):
         """Decode RTCM messages."""
+        if len(msg) < 5:
+            return -1, None, None, None, None
         i = 24
         self.msgtype = bs.unpack_from('u12', msg, i)[0]
         i += 12
