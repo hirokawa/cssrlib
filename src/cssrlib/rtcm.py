@@ -137,6 +137,7 @@ _MSM_SIG_TBL = {
     },
     uGNSS.IRN: {
         8: uSIG.L9A, 22: uSIG.L5A,
+        30: uSIG.L1D, 31: uSIG.L1P, 32: uSIG.L1X,
     },
 }
 
@@ -4347,21 +4348,92 @@ class rtcme(cssre, rtcmUtil):
     def encode_msm(self, msg, obs, i):
         """Encode MSM message."""
         sys, msm = self.msmtype(self.msgtype)
+        if sys == uGNSS.NONE or msm == 0 or obs is None:
+            return -1
 
-        # self.time, self.tow = self.encode_msm_time(sys, self.week, tow_)
-        self.week, tow_ = self.encode_msm_time(sys, self.time)
+        time = self.time
+        if (time is None or time.time == 0) and hasattr(obs, 't') and obs.t.time != 0:
+            time = obs.t
+        self.week, tow_ = self.encode_msm_time(sys, time)
 
-        ofst = 193 if sys == uGNSS.QZS else 1
+        if sys == uGNSS.QZS:
+            ofst = 193
+        elif sys == uGNSS.SBS:
+            ofst = 120
+        else:
+            ofst = 1
 
-        svmask = self.encode_mask(obs.sat, 64, ofst)
-        sigmask = self.encode_mask(obs.sig, 32)
-        self.nsat = len(obs.sat)
-        self.nsig = len(obs.sig)
+        sys_sigs = obs.sig.get(sys, {})
+        inv_sig_tbl = {usig: sid for sid, usig in _MSM_SIG_TBL.get(sys, {}).items()}
 
-        # augmentation service provider id DFi027
+        # Map MSM signal ID -> column indices per observation type and frequency
+        sig_cols = {}
+        for utyp in (uTYP.C, uTYP.L, uTYP.D, uTYP.S):
+            for col_idx, rsig in enumerate(sys_sigs.get(utyp, [])):
+                sid = inv_sig_tbl.get(rsig.sig)
+                if sid is None:
+                    continue
+                entry = sig_cols.setdefault(
+                    sid, {uTYP.C: None, uTYP.L: None, uTYP.D: None, uTYP.S: None, 'freq': 0.0}
+                )
+                entry[utyp] = col_idx
+                if entry['freq'] == 0.0 and sys != uGNSS.GLO:
+                    frq = rsig.frequency()
+                    if frq is not None:
+                        entry['freq'] = frq
+
+        if not sig_cols:
+            return -1
+
+        def _valid(val):
+            return val is not None and not np.isnan(val) and val != 0.0
+
+        has_pr = (msm != 2)
+        has_cp = (msm > 1)
+        has_cn = (msm > 3)
+        has_dop = (msm in (5, 7))
+
+        # Collect satellites belonging to sys with at least one valid cell
+        sat_rows = []
+        used_sids = set()
+        for row_idx, sat in enumerate(obs.sat):
+            sat_sys, prn = sat2prn(int(sat))
+            if sat_sys != sys:
+                continue
+            sat_has_cell = False
+            for sid, cols in sig_cols.items():
+                p_ok = has_pr and cols[uTYP.C] is not None and _valid(obs.P[row_idx, cols[uTYP.C]])
+                l_ok = has_cp and cols[uTYP.L] is not None and _valid(obs.L[row_idx, cols[uTYP.L]])
+                s_ok = has_cn and cols[uTYP.S] is not None and _valid(obs.S[row_idx, cols[uTYP.S]])
+                d_ok = has_dop and cols[uTYP.D] is not None and _valid(obs.D[row_idx, cols[uTYP.D]])
+                if p_ok or l_ok or s_ok or d_ok:
+                    sat_has_cell = True
+                    used_sids.add(sid)
+            if sat_has_cell:
+                sat_rows.append((prn, row_idx))
+
+        if not sat_rows or not used_sids:
+            return -1
+
+        sat_rows.sort(key=lambda x: x[0])
+        sig_ids = sorted(used_sids)
+        prns = [p for p, _ in sat_rows]
+
+        self.nsat = len(sat_rows)
+        self.nsig = len(sig_ids)
+        sz = self.nsat * self.nsig
+        if sz > 64:
+            return -1
+
+        svmask = self.encode_mask(prns, 64, ofst)
+        sigmask = self.encode_mask(sig_ids, 32)
+
+        # MSM header
         bs.pack_into('u12u30b1u3', msg, i, self.refid,
                      tow_, self.mi, self.iods)
-        i += 53
+        i += 46
+        bs.pack_into('u7', msg, i, 0)
+        i += 7
 
         bs.pack_into('u2u2u1u3', msg, i, self.csi,
                      self.eci, self.si, self.smi)
@@ -4369,106 +4441,192 @@ class rtcme(cssre, rtcmUtil):
         bs.pack_into('u64u32', msg, i, svmask, sigmask)
         i += 96
 
-        sz = self.nsat*self.nsig
-        if sz > 64:
-            return -1
-        ncell = 0
-        for k in range(self.nsat):
-            sz_ = len(self.sig_n[k])
-            cellmask = self.encode_mask(self.sig_n[k], self.nsig)
+        # Build and pack cell masks
+        cells = []
+        self.sig_n = []
+        for _, row_idx in sat_rows:
+            sat_sids = []
+            for sid in sig_ids:
+                cols = sig_cols[sid]
+                p_ok = has_pr and cols[uTYP.C] is not None and _valid(obs.P[row_idx, cols[uTYP.C]])
+                l_ok = has_cp and cols[uTYP.L] is not None and _valid(obs.L[row_idx, cols[uTYP.L]])
+                s_ok = has_cn and cols[uTYP.S] is not None and _valid(obs.S[row_idx, cols[uTYP.S]])
+                d_ok = has_dop and cols[uTYP.D] is not None and _valid(obs.D[row_idx, cols[uTYP.D]])
+                if p_ok or l_ok or s_ok or d_ok:
+                    sat_sids.append(sid)
+                    cells.append((row_idx, sid))
+            self.sig_n.append(sat_sids)
+            cellmask = 0
+            for j, sid in enumerate(sig_ids):
+                if sid in sat_sids:
+                    cellmask |= 1 << (self.nsig - 1 - j)
             bs.pack_into(f'u{self.nsig}', msg, i, cellmask)
             i += self.nsig
-            ncell += sz_
+
+        ncell = len(cells)
+        rms = rCST.CLIGHT * 1e-3
+        clight = rCST.CLIGHT
 
         r = np.zeros(self.nsat)
-        pr = np.ones(ncell)*np.nan
-        cp = np.ones(ncell)*np.nan
-        lock = np.zeros(ncell, dtype=int)
-        half = np.zeros(ncell, dtype=int)
-        cnr = np.zeros(ncell)
-        rrf = np.zeros(ncell)
-
+        r_int = np.zeros(self.nsat, dtype=int)
+        r_mod = np.zeros(self.nsat, dtype=int)
         ex = np.zeros(self.nsat, dtype=int)
-        rr = np.zeros(self.nsat)
+        rr_k = np.full(self.nsat, -8192, dtype=int)
 
-        rms = rCST.CLIGHT*1e-3
-
-        nobs, nsig = obs.P.shape()
-
-        for i in range(nobs):
-            for j in range(nsig):
-                k = 0  # TBD
-                # freq = obs.sig.frequency()
-                r[k] = self.round_i(
-                    obs.P[i, j]/(rms*rCST.P2_10))*rms*rCST.P2_10
-
-                # satellite part
-                if msm >= 1 and msm <= 3:
-                    for k in range(self.nsat):
-                        v = int(r[k]/rms)
-                        bs.pack_into('u10', msg, i, v)
-                        i += 10
+        # Compute satellite rough ranges and rough range rates
+        for k, (_, row_idx) in enumerate(sat_rows):
+            p_ref = None
+            for sid in self.sig_n[k]:
+                c_col = sig_cols[sid][uTYP.C]
+                if c_col is not None and _valid(obs.P[row_idx, c_col]):
+                    p_ref = obs.P[row_idx, c_col]
+                    break
+            if p_ref is not None:
+                if msm <= 3:
+                    ri = round(p_ref / rms)
+                    if 0 <= ri < 1023:
+                        r_int[k] = ri
+                        r[k] = ri * rms
+                    else:
+                        r_int[k] = 1023
                 else:
-                    for k in range(self.nsat):
-                        v = int(r[k]/rms)
-                        bs.pack_into('u8', msg, i, v)
-                        i += 8
+                    r_ms = round(p_ref / (rms * rCST.P2_10))
+                    ri = r_ms >> 10
+                    rm = r_ms & 0x3ff
+                    if 0 <= ri < 255:
+                        r_int[k] = ri
+                        r_mod[k] = rm
+                        r[k] = (ri + rm * rCST.P2_10) * rms
+                    else:
+                        r_int[k] = 255
+            else:
+                r_int[k] = 1023 if msm <= 3 else 255
 
-                if msm == 5 or msm == 7:
-                    for k in range(self.nsat):
-                        bs.pack_into('u4', msg, i, ex[k])
-                        i += 4
+            if has_dop:
+                rr_vals = []
+                for sid in self.sig_n[k]:
+                    d_col = sig_cols[sid][uTYP.D]
+                    freq = sig_cols[sid]['freq']
+                    if d_col is not None and freq > 0.0 and _valid(obs.D[row_idx, d_col]):
+                        rr_vals.append(-obs.D[row_idx, d_col] * clight / freq)
+                if rr_vals:
+                    rr_mid = 0.5 * (min(rr_vals) + max(rr_vals))
+                    rr_i = round(rr_mid)
+                    if -8191 <= rr_i <= 8191:
+                        rr_k[k] = rr_i
 
-                    for k in range(self.nsat):
-                        if r[k] != 0.0:
-                            v = int(r[k]/(rCST.P2_10*rms))
-                            bs.pack_into('u10', msg, i, v)
-                            i += 10
+        # Pack satellite part
+        if 1 <= msm <= 3:
+            for k in range(self.nsat):
+                bs.pack_into('u10', msg, i, int(r_int[k]))
+                i += 10
+        else:
+            for k in range(self.nsat):
+                bs.pack_into('u8', msg, i, int(r_int[k]))
+                i += 8
+            if msm == 5 or msm == 7:
+                for k in range(self.nsat):
+                    bs.pack_into('u4', msg, i, int(ex[k]))
+                    i += 4
+            for k in range(self.nsat):
+                bs.pack_into('u10', msg, i, int(r_mod[k]))
+                i += 10
+            if msm == 5 or msm == 7:
+                for k in range(self.nsat):
+                    bs.pack_into('s14', msg, i, int(rr_k[k]))
+                    i += 14
 
-                if msm == 5 or msm == 7:
-                    for k in range(self.nsat):
-                        v = int(rr[k])
-                        bs.pack_into('s14', msg, i, v)
-                        i += 14
+        if ncell == 0:
+            return i
 
-                # signal part
-                if msm != 2:
-                    sz = 15 if msm < 6 else 20
-                    scl = rCST.P2_24 if msm < 6 else rCST.P2_29
-                    for k in range(ncell):
-                        pr_ = int(pr[k]/(scl*rms))
-                        bs.pack_into('s'+str(sz), msg, i, pr_)
-                        i += sz
+        # Map row_idx -> satellite index k for rr_k and r[k] lookup
+        row_to_k = {row_idx: k for k, (_, row_idx) in enumerate(sat_rows)}
 
-                if msm > 1:
-                    sz = 22 if msm < 6 else 24
-                    scl = rCST.P2_29 if msm < 6 else rCST.P2_31
-                    for k in range(ncell):
-                        cp_ = int(cp[k]/(scl*rms))
-                        bs.pack_into('s'+str(sz), msg, i, cp_)
-                        i += sz
+        # Pack signal part
+        if has_pr:
+            pr_sz = 15 if msm < 6 else 20
+            pr_inv = -(1 << (pr_sz - 1))
+            pr_scl = (rCST.P2_24 if msm < 6 else rCST.P2_29) * rms
+            fmt = f's{pr_sz}'
+            for row_idx, sid in cells:
+                k = row_to_k[row_idx]
+                c_col = sig_cols[sid][uTYP.C]
+                pr_i = pr_inv
+                if r[k] != 0.0 and c_col is not None and _valid(obs.P[row_idx, c_col]):
+                    val = round((obs.P[row_idx, c_col] - r[k]) / pr_scl)
+                    if pr_inv < val <= -pr_inv - 1:
+                        pr_i = val
+                bs.pack_into(fmt, msg, i, pr_i)
+                i += pr_sz
 
-                    sz = 4 if msm < 6 else 10
-                    for k in range(ncell):
-                        bs.pack_into('u'+str(sz), msg, i, lock[k])
-                        i += sz
+        if has_cp:
+            cp_sz = 22 if msm < 6 else 24
+            cp_inv = -(1 << (cp_sz - 1))
+            cp_scl = (rCST.P2_29 if msm < 6 else rCST.P2_31) * rms
+            fmt_cp = f's{cp_sz}'
+            cp_list = []
+            lock_list = []
+            half_list = []
+            has_lli = len(obs.lli) > 0
+            for row_idx, sid in cells:
+                k = row_to_k[row_idx]
+                l_col = sig_cols[sid][uTYP.L]
+                freq = sig_cols[sid]['freq']
+                cp_i = cp_inv
+                lk_i = 0
+                hf_i = 0
+                if r[k] != 0.0 and freq > 0.0 and l_col is not None and _valid(obs.L[row_idx, l_col]):
+                    cp_m = obs.L[row_idx, l_col] * clight / freq - r[k]
+                    val = round(cp_m / cp_scl)
+                    if cp_inv < val <= -cp_inv - 1:
+                        cp_i = val
+                        lli_v = int(obs.lli[row_idx, l_col]) if has_lli else 0
+                        lk_i = 0 if (lli_v & 1) else 1
+                        hf_i = 1 if (lli_v & 2) else 0
+                cp_list.append(cp_i)
+                lock_list.append(lk_i)
+                half_list.append(hf_i)
 
-                    for k in range(ncell):
-                        bs.pack_into('u1', msg, i, half[k])
-                        i += 1
+            for cp_i in cp_list:
+                bs.pack_into(fmt_cp, msg, i, cp_i)
+                i += cp_sz
 
-                if msm > 3:
-                    sz = 6 if msm < 6 else 10
-                    scl = 1.0 if msm < 6 else 0.0625
-                    for k in range(ncell):
-                        v = int(cnr[k]/scl)
-                        bs.pack_into('u'+str(sz), msg, i, v)
-                        i += sz
+            lk_sz = 4 if msm < 6 else 10
+            fmt_lk = f'u{lk_sz}'
+            for lk_i in lock_list:
+                bs.pack_into(fmt_lk, msg, i, lk_i)
+                i += lk_sz
 
-                if msm == 5 or msm == 7:
-                    for k in range(ncell):
-                        bs.pack_into('s15', msg, i, rrf[k]*1e4)
-                        i += 15
+            for hf_i in half_list:
+                bs.pack_into('u1', msg, i, hf_i)
+                i += 1
+
+        if has_cn:
+            cn_sz = 6 if msm < 6 else 10
+            cn_scl = 1.0 if msm < 6 else 0.0625
+            cn_max = (1 << cn_sz) - 1
+            fmt_cn = f'u{cn_sz}'
+            for row_idx, sid in cells:
+                s_col = sig_cols[sid][uTYP.S]
+                cn_i = 0
+                if s_col is not None and _valid(obs.S[row_idx, s_col]):
+                    cn_i = max(0, min(cn_max, round(obs.S[row_idx, s_col] / cn_scl)))
+                bs.pack_into(fmt_cn, msg, i, cn_i)
+                i += cn_sz
+
+        if has_dop:
+            for row_idx, sid in cells:
+                k = row_to_k[row_idx]
+                d_col = sig_cols[sid][uTYP.D]
+                freq = sig_cols[sid]['freq']
+                rrf_i = -16384
+                if rr_k[k] != -8192 and freq > 0.0 and d_col is not None and _valid(obs.D[row_idx, d_col]):
+                    rr_val = -obs.D[row_idx, d_col] * clight / freq
+                    val = round((rr_val - rr_k[k]) / 1e-4)
+                    if -16383 <= val <= 16383:
+                        rrf_i = val
+                bs.pack_into('s15', msg, i, rrf_i)
+                i += 15
 
         return i
 
@@ -5086,3 +5244,32 @@ class rtcme(cssre, rtcmUtil):
             i = self.encode_ssr_iono(msg, i)
 
         return i
+
+    def encode_frame(self, obs=None, msgtype=None, mi=None, refid=None,
+                     max_len=4096):
+        """Encode an RTCM 3 message into a complete framed packet."""
+        if msgtype is not None:
+            self.msgtype = msgtype
+        if mi is not None:
+            self.mi = mi
+        if refid is not None:
+            self.refid = refid
+        if obs is not None and hasattr(obs, 't') and obs.t.time != 0:
+            self.time = obs.t
+
+        buff = bytearray(max_len)
+        msg = bytearray(max_len)
+
+        nbits = self.encode(buff, obs)
+        if nbits < 0:
+            return b""
+
+        len_ = (nbits + 7) // 8
+        if len_ + 6 > max_len:
+            return b""
+
+        self.set_body(msg, buff, 0, len_)
+        self.set_sync(msg, 0)
+        self.set_len(msg, 0, len_)
+        self.set_checksum(msg, 0)
+        return bytes(msg[:self.dlen])
