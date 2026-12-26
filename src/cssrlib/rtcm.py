@@ -1020,6 +1020,7 @@ class rtcm(cssr, rtcmUtil):
             i += 20
             self.time = gpst2time(self.week, self.tow)
 
+        v = {}
         if self.subtype not in [sRTCM.SSR_PBIAS_EX]:
             udi, mi = bs.unpack_from('u4b1', msg, i)
             i += 5
@@ -1057,7 +1058,7 @@ class rtcm(cssr, rtcmUtil):
 
     def decode_sat(self, msg, i, sys=uGNSS.NONE):
         """Decode satellite id."""
-        if self.msgtype == 4076:
+        if self.msgtype == 4076 or (41 <= self.msgtype <= 100):
             blen = 6
         else:
             if sys == uGNSS.GLO:
@@ -3045,8 +3046,7 @@ class rtcm(cssr, rtcmUtil):
         self.ustr = bytes(msg[ic:ic+ncp]).decode()
 
     def decode_ssr_metadata(self, msg, i):
-        """Decode SSR Metadata Message."""
-        # nm: nomber of ssr model/correction entries
+        """Decode SSR Metadata Message (E60)."""
         iodssr, pid, sid, nm = bs.unpack_from('u4u16u4u5', msg, i)
         i += 29
 
@@ -3054,49 +3054,43 @@ class rtcm(cssr, rtcmUtil):
         self.pid = pid
         self.sid = sid
         self.nm = nm  # number of entries
+        self.ssr_meta = []
 
-        if nm == 0:  # no metadata
+        for _ in range(nm):
+            mt, ap, mi = bs.unpack_from('u5u1b1', msg, i)
             i += 7
-            return i
-
-        mpi = 0
-        # Model/Correction Part
-
-        # Model/Correction Type Indicator: DF+64
-        # 1:satellite antenna PCV, 2:satellite antenna GDV
-        # 3:solid earth tides, 4:ocean loading, 5:pole tides, 6:relatively
-        # 7:GNSS BE reference
-
-        # Model/Correction Application Indicator: DF+65 0:not applied,1:applied
-        # Non-Default Model/Correction Indicator: DF+66 0:default,1:non default
-        mt, ap, mi = bs.unpack_from('u5u1b1', msg, i)
-        i += 7
-        if mi:
-            # non-default model/correction id DF+67
-            # mci = bs.unpack_from('u3', msg, i)[0]
-            i += 3
-        iodmi = bs.unpack_from('b1', msg, i)[0]  # DF+68
-        i += 1
-        if iodmi:
-            # DF+69 model/correction data IOD
-            # iodm = bs.unpack_from('u6', msg, i)[0]
-            i += 6
-        if mi:
-            # DF+070 1:additional model parameter present
-            mpi = bs.unpack_from('b1', msg, i)[0]
+            mci = 0
+            if mi:
+                mci = bs.unpack_from('u3', msg, i)[0]
+                i += 3
+            iodmi = bs.unpack_from('b1', msg, i)[0]  # DF+068
             i += 1
-        if mpi:
-            # number of additional model parameter bits DF+071
-            nb = bs.unpack_from('u8', msg, i)[0]
-            i += 8
-        if mi and mpi:
-            # aditional model parameter DF+072
-            # data = bs.unpack_from('u'+str(nb), msg, i)[0]
-            i += nb
+            iodm = 0
+            if iodmi:
+                iodm = bs.unpack_from('u6', msg, i)[0]  # DF+069
+                i += 6
+            mpi = False
+            nb = 0
+            data = 0
+            if mi:
+                mpi = bs.unpack_from('b1', msg, i)[0]  # DF+070
+                i += 1
+                if mpi:
+                    nb = bs.unpack_from('u8', msg, i)[0]  # DF+071
+                    i += 8
+                    if nb > 0:
+                        data = bs.unpack_from('u'+str(nb), msg, i)[0]  # DF+072
+                        i += nb
+            gnss, be = 0, 0
+            if mt == 7:  # GNSS BE Reference (DF+097, DF+098)
+                gnss, be = bs.unpack_from('u4u4', msg, i)
+                i += 8
 
-        if mt == 7:  # GNSS BE Reference
-            gnss, be = bs.unpack_from('u4u4', msg, i)
-            i += 8
+            self.ssr_meta.append({
+                'mt': mt, 'ap': ap, 'mi': mi, 'mci': mci,
+                'iodmi': iodmi, 'iodm': iodm, 'mpi': mpi,
+                'nb': nb, 'data': data, 'gnss': gnss, 'be': be,
+            })
 
         return i
 
@@ -3104,19 +3098,14 @@ class rtcm(cssr, rtcmUtil):
         """Decode GNSS Satellite Antenna Message (E80,81,82,83,84)."""
         sys = self.get_ssr_sys(self.msgtype)
 
-        # Provider ID
-        # Satellite Antenna IOD (DF+10)
-        # Phase Center Information Infdicator (DF+11)
-        # Group Delay Informatyion Indicator (DF+12)
-        # Nadir Angle Dependent Corrections Indicator (DF+13)
         pid, iods, pci, gdi, ndi = bs.unpack_from('u16u6b1b1b1', msg, i)
         i += 25
+        self.pid = pid
+        self.iods = iods
+        emax, nde = 0, 0
         if ndi:
-            # Maximum off-nadir angle (DF+14)
-            # Nadir angle dependent corrections range extension (DF+15)
             emax, nde = bs.unpack_from('u5u4', msg, i)
             i += 9
-        # Satellite Set Indicator (DF+16): set if True, else for single
         ssi, satmask = bs.unpack_from('b1u64', msg, i)
         i += 65
 
@@ -3125,27 +3114,25 @@ class rtcm(cssr, rtcmUtil):
             sat = self.svid2sat(sys, svid)
             if sat not in self.antc:
                 self.antc[sat] = {}
-            # Frequency Set Indicator (DF+17) Set if True else Single
-            # GNSS Frequency Mask (DF+18)
             fsi, freqmask = bs.unpack_from('b1u6', msg, i)
             i += 7
-            freq_, nf = self.decode_mask(freqmask, 6, 0)
+            freq_, nf = self.decode_mask(freqmask, 6, 1)
             for freq in freq_:  # Frequency part
-                # Nadir correction indicator (DF+19)
                 nci = bs.unpack_from('b1', msg, i)[0]
                 i += 1
                 if nci:  # nadir corrections
-                    nadc_ = bs.unpack_from('s12', msg, i)[0]  # DF+20
+                    nadc_ = bs.unpack_from('s12', msg, i)[0]  # DF+020
                     i += 12
                     nadc = self.sval(nadc_, 12, 1e-3)  # [m]
                 else:
                     nadc = None
-                if ndi:  # nadir angle dependent corrections (PCVs) (DF+21)
-                    naddc = np.zeros(nde+1)
-                    for k in range(nde+1):
-                        naddc_ = bs.unpack_from('s'+str(3+nde), msg, i)[0]
-                        i += 3+nde
-                        naddc[k] = self.sval(naddc_, 3+nde, 1e-3)  # [m]
+                if ndi:  # nadir angle dependent corrections (0 to DF+014)
+                    naddc = np.zeros(emax+1)
+                    nb_pcv = 3+nde
+                    for k in range(emax+1):
+                        naddc_ = bs.unpack_from('s'+str(nb_pcv), msg, i)[0]
+                        i += nb_pcv
+                        naddc[k] = self.sval(naddc_, nb_pcv, 1e-3)  # [m]
                 else:
                     naddc = None
                 self.antc[sat][freq] = satAntCorr(nadc, naddc)
@@ -3153,31 +3140,30 @@ class rtcm(cssr, rtcmUtil):
 
     def decode_ssr_grid(self, msg, i):
         """Decode SSR Grid Definition Message (E61)."""
-        self.pid, self.mi, gid, gtype = bs.unpack_from('u16b1u10u3', msg, i)
-        i += 30
+        self.pid, self.mi, self.mmsn, gid, gtype = bs.unpack_from(
+            'u16b1u5u10u3', msg, i)
+        i += 35
 
         self.gid = gid
         self.gtype = gtype
         self.inet = gid
 
-        # """load grid coordinates from file """
         dtype0 = [('nid', 'i4'), ('gid', 'i4'),
                   ('lat', 'f8'), ('lon', 'f8'), ('alt', 'f8')]
 
         if gtype == 0:  # grid type 0
-            lat0, lon0, alt0, ofst, npnt = bs.unpack_from(
-                's18s19u10u12u8', msg, i)
-            i += 67
+            lat0, lon0, alt0, npnt = bs.unpack_from(
+                's18s19u10u8', msg, i)
+            i += 55
 
             lat = self.sval(lat0, 18, 1e-3)
             lon = self.sval(lon0, 19, 1e-3)
             alt = self.sval(alt0, 10, 12.5)-1000.0
-            self.grid = np.array([(gid, ofst, lat, lon, alt)], dtype=dtype0)
+            self.grid = np.array([(gid, 0, lat, lon, alt)], dtype=dtype0)
             self.dpos = np.zeros((npnt, 3))
             self.pos0 = np.array([lat, lon, alt])
-            self.ofst = ofst
 
-            for k in range(ofst, ofst+npnt):
+            for k in range(npnt):
                 dlat, dlon, dalt = bs.unpack_from('s13s14s9', msg, i)
                 i += 36
                 dlat_s = self.sval(dlat, 13, 1e-3)
@@ -3188,19 +3174,18 @@ class rtcm(cssr, rtcmUtil):
                 alt += dalt_s
                 d = np.array([(gid, k+1, lat, lon, alt)], dtype=dtype0)
                 self.grid = np.append(self.grid, d)
-                self.dpos[k-ofst, :] = (dlat_s, dlon_s, dalt_s)
+                self.dpos[k, :] = (dlat_s, dlon_s, dalt_s)
 
         elif gtype == 1:  # grid type 1
-            lat0, lon0, ofst, npnt = bs.unpack_from('s18s19u12u8', msg, i)
-            i += 57
+            lat0, lon0, npnt = bs.unpack_from('s18s19u8', msg, i)
+            i += 45
 
             lat = self.sval(lat0, 18, 1e-3)
             lon = self.sval(lon0, 19, 1e-3)
 
-            self.grid = np.array([(gid, ofst, lat, lon, 0)], dtype=dtype0)
+            self.grid = np.array([(gid, 0, lat, lon, 0)], dtype=dtype0)
             self.dpos = np.zeros((npnt, 3))
             self.pos0 = np.array([lat, lon, 0])
-            self.ofst = ofst
 
             for k in range(npnt):
                 dlat, dlon = bs.unpack_from('s13s14', msg, i)
@@ -3209,9 +3194,9 @@ class rtcm(cssr, rtcmUtil):
                 dlon_s = self.sval(dlon, 14, 1e-3)
                 lat += dlat_s
                 lon += dlon_s
-                d = np.array([(gid, k, lat, lon, 0)], dtype=dtype0)
+                d = np.array([(gid, k+1, lat, lon, 0)], dtype=dtype0)
                 self.grid = np.append(self.grid, d)
-                self.dpos[k-ofst, :] = (dlat_s, dlon_s, 0)
+                self.dpos[k, :] = (dlat_s, dlon_s, 0)
 
         elif gtype == 2:  # grid type 2
             lat0_, lon0_, nrow, ncol, dlat_, dlon_, gma = bs.unpack_from(
@@ -3221,7 +3206,11 @@ class rtcm(cssr, rtcmUtil):
             lon0 = self.sval(lon0_, 19, 1e-3)
             dlat = self.sval(dlat_, 9, 0.01)
             dlon = self.sval(dlon_, 10, 0.01)
-            self.grid = np.array()
+            self.nrow = nrow
+            self.ncol = ncol
+            self.dlat = dlat
+            self.dlon = dlon
+            self.gma = gma
 
             if gma:
                 latmask = bs.unpack_from('u'+str(nrow), msg, i)[0]
@@ -3238,7 +3227,7 @@ class rtcm(cssr, rtcmUtil):
             else:
                 iex = []
 
-            ii = ofst
+            ii = 0
             self.grid = np.array([], dtype=dtype0)
             for j in range(ncol):
                 for k in range(nrow):
@@ -3288,106 +3277,111 @@ class rtcm(cssr, rtcmUtil):
         return i
 
     def decode_ssr_trop(self, msg, i, inet=0):
-        """Decode SSR Tropspheric Correction Message."""
+        """Decode SSR Tropospheric Correction Message (E95)."""
         i, v = self.decode_head(msg, i)
-        # Grid ID: DF+022
-        # Residual model indicator DF+009
-        gid, rmi = bs.unpack_from('u10b1', msg, i)
-        i += 11
+        # Grid ID: DF+022, Grid Node Offset: DF+094, Model Info Indicator: DF+095
+        gid, ofst, mmi = bs.unpack_from('u10u12b1', msg, i)
+        i += 23
         inet = gid
+        self.gid = gid
+        self.mmi = mmi
 
-        # atmospheric model part
-        dah, dbh, dch, daw, dbw, dcw = bs.unpack_from(
-            's11s9s9s13s6s5', msg, i)
-        i += 53
-        ct00h, ct10h, ct01h = bs.unpack_from('s13s15s15', msg, i)
-        i += 43
-        ct00w, ct10w, ct01w = bs.unpack_from('s13s15s15', msg, i)
-        i += 43
+        if mmi:  # Model Information Part (Table 2.6-114)
+            dah, dbh, dch, daw, dbw, dcw = bs.unpack_from(
+                's11s9s9s13s6s5', msg, i)
+            i += 53
+            ct00h, ct10h, ct01h = bs.unpack_from('s13s15s15', msg, i)
+            i += 43
+            ct00w, ct10w, ct01w = bs.unpack_from('s13s15s15', msg, i)
+            i += 43
+            n, m = bs.unpack_from('u4u4', msg, i)
+            i += 8
 
-        # mapping function for  hydrostatic/wet term
+            ah = self.sval(dah, 11, 2.5e-7)+0.00118
+            bh = self.sval(dbh, 9, 5e-6)+0.00298
+            ch = self.sval(dch, 9, 2e-4)+0.0682
+            aw = self.sval(daw, 13, 1e-6)+0.000104
+            bw = self.sval(dbw, 6, 2.5e-5)+0.0015
+            cw = self.sval(dcw, 5, 2e-3)+0.048
 
-        ah = self.sval(dah, 11, 2.5e-7)+0.00118
-        bh = self.sval(dbh, 9, 5e-6)+0.00298
-        ch = self.sval(dch, 9, 2e-4)+0.0682
-        aw = self.sval(daw, 13, 1e-6)+0.000104
-        bw = self.sval(dbw, 6, 2.5e-5)+0.0015
-        cw = self.sval(dcw, 5, 2e-3)+0.048
+            ct = np.zeros((2, 4))
+            ct[0, 0] = self.sval(ct00h, 13, 0.1e-3)+2.3
+            ct[0, 1] = self.sval(ct01h, 15, 0.01e-3)
+            ct[0, 2] = self.sval(ct10h, 15, 0.01e-3)
+            ct[1, 0] = self.sval(ct00w, 13, 0.1e-3)+0.252
+            ct[1, 1] = self.sval(ct01w, 15, 0.01e-3)
+            ct[1, 2] = self.sval(ct10w, 15, 0.01e-3)
 
-        ct = np.zeros((2, 4))
+            self.lc[inet].ct = ct
+            self.lc[inet].maph = np.array([ah, bh, ch])
+            self.lc[inet].mapw = np.array([aw, bw, cw])
+            self.nlen = n
+            self.mlen = m
+        else:
+            n = getattr(self, 'nlen', 0)
+            m = getattr(self, 'mlen', 0)
 
-        # hydrostatic
-        ct[0, 0] = self.sval(ct00h, 13, 0.1e-3)+2.3  # offset c00 [m]
-        # south-north gradient c01 [m/deg]
-        ct[0, 1] = self.sval(ct01h, 15, 0.01e-3)
-        # west-east gradient c10 [m/deg]
-        ct[0, 2] = self.sval(ct10h, 15, 0.01e-3)
+        grid_all = getattr(self, 'grid', None)
+        ng = self.lc[inet].ng if self.lc[inet].ng > 0 else (
+            len(grid_all[grid_all['nid'] == inet]) if isinstance(grid_all, np.ndarray) else 0)
 
-        # wet
-        ct[1, 0] = self.sval(ct00w, 13, 0.1e-3)+0.252  # offset c00 [m]
-        # south-north gradient c01    [m/deg]
-        ct[1, 1] = self.sval(ct01w, 15, 0.01e-3)
-        # west-east gradient c10 [m/deg]
-        ct[1, 2] = self.sval(ct10w, 15, 0.01e-3)
+        rh = np.zeros(ofst+ng) if n > 0 and ng > 0 else None
+        rw = np.zeros(ofst+ng) if m > 0 and ng > 0 else None
 
-        if rmi:  # residual information part
-            ofst, ng, n, m = bs.unpack_from('u12u12u4u4', msg, i)
-            i += 32
-
-            rh = np.zeros(ofst+ng) if n > 0 else None
-            rw = np.zeros(ofst+ng) if m > 0 else None
-
+        if (n > 0 or m > 0) and ng > 0:  # Residual Part (Table 2.6-115)
             for k in range(ofst, ofst+ng):
                 if n > 0:
                     rh_ = bs.unpack_from(f's{n}', msg, i)[0]
                     i += n
-                    # hydrostatic grid point residual [m]
                     rh[k] = self.sval(rh_, n, 0.1e-3)
                 if m > 0:
                     rw_ = bs.unpack_from(f's{m}', msg, i)[0]
                     i += m
-                    # wet grid point residual [m]
                     rw[k] = self.sval(rw_, m, 0.1e-3)
 
-        # functional term parameters
-        self.lc[inet].ct = ct
-        # mapping function parameters
-        self.lc[inet].maph = np.array([ah, bh, ch])
-        self.lc[inet].mapw = np.array([aw, bw, cw])
         self.lc[inet].dth = rh
         self.lc[inet].dtw = rw
-
         self.lc[inet].ng = ng
         self.lc[inet].ofst = ofst
-
         self.iodssr = v['iodssr']
-        self.rmi = rmi
         return i
 
     def decode_ssr_iono(self, msg, i, inet=0):
         """Decode SSR regional ionospheric correction message (E96-E100)."""
         sys = self.get_ssr_sys(self.msgtype)
         i, v = self.decode_head(msg, i, sys)
-        # Grid ID DF+22
-        # Polynomial Model Indicator DF+96
-        # Residual Model Indicator DF+099
-        # Satellite mask DF394
-        self.gid, self.pmi, self.rmi, satmask = bs.unpack_from(
-            'u10b1b1u64', msg, i)
-        i += 76
-        # Zenith-mapped STEC Polynomial Gradient Indicator DF+60
+        # Grid ID DF+022, Grid Node Offset DF+094, Model Info Indicator DF+095,
+        # Polynomial Model Indicator DF+096, Satellite mask DF394
+        self.gid, ofst, self.mmi, self.pmi, satmask = bs.unpack_from(
+            'u10u12b1b1u64', msg, i)
+        i += 88
         svid, nsat = self.decode_mask(satmask, 64, 1)
         sat = np.zeros(nsat, dtype=int)
         for k in range(nsat):
-            # sat[k] = self.svid2sat(sys, svid[k], True)
             sat[k] = self.svid2sat(sys, svid[k])
 
         inet = self.gid
         self.lc[inet].sat_n = sat
+        self.lc[inet].ofst = ofst
 
-        if self.pmi:  # polynomial model information part
-            self.pgi = bs.unpack_from('b1', msg, i)[0]
-            i += 1
+        if self.mmi:  # Model Information Part (Table 2.6-117)
+            self.pgi, rlen = bs.unpack_from('b1u4', msg, i)
+            i += 5
+            if rlen > 0:
+                sf = bs.unpack_from('u3', msg, i)[0]  # DF+073
+                i += 3
+                scl = 1e-3*(2**sf)
+            else:
+                sf = 0
+                scl = 1.0
+            self.rlen = rlen
+            self.sf = sf
+        else:
+            rlen = getattr(self, 'rlen', 0)
+            sf = getattr(self, 'sf', 0)
+            scl = 1e-3*(2**sf) if rlen > 0 else 1.0
+
+        if self.pmi:  # Polynomial Model Part (Table 2.6-118)
             sz = 3 if self.pgi else 1
             self.lc[inet].ci = {}
             self.lc[inet].stype = {}
@@ -3397,9 +3391,8 @@ class rtcm(cssr, rtcmUtil):
                 c00 = bs.unpack_from('s17', msg, i)[0]
                 i += 17
                 self.lc[inet].ci[sat_][0] = self.sval(c00, 17, 0.01)
-                if self.pgi:  # polynomial grandient indicator is true
+                if self.pgi:
                     self.lc[inet].stype[sat_] = 1
-
                     c01, c10 = bs.unpack_from('s18s18', msg, i)
                     i += 36
                     self.lc[inet].ci[sat_][1] = self.sval(c01, 18, 1e-3)
@@ -3407,21 +3400,13 @@ class rtcm(cssr, rtcmUtil):
                 else:
                     self.lc[inet].stype[sat_] = 0
 
-        if self.rmi:  # residual model information part
-            ofst, ng, rlen = bs.unpack_from('u12u12u5', msg, i)
-            i += 29
-            if rlen > 0:
-                # Zenith-mapped STEC Grid Point Residual
-                # Resolution Scale Factor Exponent
-                sf = bs.unpack_from('u3', msg, i)[0]  # DF+073
-                i += 3
-                scl = 1e-3*(2**sf)
-            else:
-                scl = 1.0
+        grid_all = getattr(self, 'grid', None)
+        ng = self.lc[inet].ng if self.lc[inet].ng > 0 else (
+            len(grid_all[grid_all['nid'] == inet]) if isinstance(grid_all, np.ndarray) else 0)
 
+        if rlen > 0 and ng > 0:  # Residual Part (Table 2.6-119)
             self.lc[inet].dstec = {}
             fmt = 's'+str(rlen)
-
             for k in range(nsat):
                 sat_ = sat[k]
                 self.lc[inet].dstec[sat_] = np.zeros(ofst+ng)
@@ -3431,7 +3416,6 @@ class rtcm(cssr, rtcmUtil):
                     self.lc[inet].dstec[sat_][j] = self.sval(res, rlen, scl)
 
             self.lc[inet].ng = ng
-            self.lc[inet].ofst = ofst
 
         return i
 
@@ -4681,46 +4665,70 @@ class rtcme(cssre, rtcmUtil):
         return i
 
     def encode_ssr_metadata(self, msg, i):
-        """Encode SSR meta-information message (MT60)."""
-        # nm: nomber of ssr model/correction entries
+        """Encode SSR meta-information message (E60)."""
+        meta = getattr(self, 'ssr_meta', [])
+        nm = len(meta) if meta else self.nm
         bs.pack_into('u4u16u4u5', msg, i, self.iodssr, self.pid,
-                     self.sid, self.nm)
+                     self.sid, nm)
         i += 29
 
-        if self.nm == 0:  # no metadata
+        for entry in meta[:nm]:
+            mt = entry.get('mt', 0)
+            ap = entry.get('ap', False)
+            mi = entry.get('mi', False)
+            bs.pack_into('u5u1b1', msg, i, mt, ap, mi)
             i += 7
-            return i
+            if mi:
+                bs.pack_into('u3', msg, i, entry.get('mci', 0))
+                i += 3
+            iodmi = entry.get('iodmi', False)
+            bs.pack_into('b1', msg, i, iodmi)
+            i += 1
+            if iodmi:
+                bs.pack_into('u6', msg, i, entry.get('iodm', 0))
+                i += 6
+            if mi:
+                mpi = entry.get('mpi', False)
+                bs.pack_into('b1', msg, i, mpi)
+                i += 1
+                if mpi:
+                    nb = entry.get('nb', 0)
+                    bs.pack_into('u8', msg, i, nb)
+                    i += 8
+                    if nb > 0:
+                        bs.pack_into('u'+str(nb), msg, i, entry.get('data', 0))
+                        i += nb
+            if mt == 7:
+                bs.pack_into('u4u4', msg, i,
+                             entry.get('gnss', 0), entry.get('be', 0))
+                i += 8
 
-        # TBD
         return i
 
     def encode_ssr_grid(self, msg, i):
-        """Encode SSR grid definition message (MT61)."""
-        bs.pack_into('u16b1u10u3', msg, i, self.pid,
-                     self.mi, self.gid, self.gtype)
-        i += 30
+        """Encode SSR grid definition message (E61)."""
+        mmsn = getattr(self, 'mmsn', 0)
+        bs.pack_into('u16b1u5u10u3', msg, i, self.pid,
+                     self.mi, mmsn, self.gid, self.gtype)
+        i += 35
 
         self.inet = self.gid
         grid = self.grid[self.grid['nid'] == self.inet]
         self.ng = grid.shape[0]
 
         if self.gtype == 0:  # grid type 0
-            gid, ofst, lat, lon, alt = grid[0]
+            _, _, lat, lon, alt = grid[0]
 
-            lat_i = int(lat/1e-3)
-            lon_i = int(lon/1e-3)
-            alt_i = int((alt+1000)/12.5)
+            lat_i = round(lat/1e-3)
+            lon_i = round(lon/1e-3)
+            alt_i = round((alt+1000)/12.5)
 
-            # Latitude of Reference Point DF+024
-            # Longitude of Reference Point DF+025
-            # Ellipsoidal Height of Reference Point DF+026
-            # Number of Relative Points: DF+027
-            bs.pack_into('s18s19u10u12u8', msg, i, lat_i, lon_i, alt_i,
-                         self.ofst, self.ng-1)
-            i += 67
+            bs.pack_into('s18s19u10u8', msg, i, lat_i, lon_i, alt_i,
+                         self.ng-1)
+            i += 55
 
             for k in range(1, self.ng):
-                gid, ofst, lat_, lon_, alt_ = grid[k]
+                _, _, lat_, lon_, alt_ = grid[k]
                 dlat = lat_-lat
                 dlon = lon_-lon
                 dalt = alt_-alt
@@ -4728,45 +4736,41 @@ class rtcme(cssre, rtcmUtil):
                 lon = lon_
                 alt = alt_
 
-                dlat_i = int(dlat/1e-3)
-                dlon_i = int(dlon/1e-3)
-                dalt_i = int(dalt/12.5)
-
-                bs.pack_into('s13s14s9', msg, i, dlat_i, dlon_i, dalt_i)
+                bs.pack_into('s13s14s9', msg, i,
+                             round(dlat/1e-3), round(dlon/1e-3),
+                             round(dalt/12.5))
                 i += 36
 
         elif self.gtype == 1:  # grid type 1
-            gid, ofst, lat, lon, alt = grid[0]
+            _, _, lat, lon, _ = grid[0]
 
-            lat_i = int(lat/1e-3)
-            lon_i = int(lon/1e-3)
+            lat_i = round(lat/1e-3)
+            lon_i = round(lon/1e-3)
 
-            bs.pack_into('s18s19u12u8', msg, i, lat_i, lon_i,
-                         self.ofst, self.ng-1)
-            i += 57
+            bs.pack_into('s18s19u8', msg, i, lat_i, lon_i, self.ng-1)
+            i += 45
 
             for k in range(1, self.ng):
-                gid, ofst, lat_, lon_, _ = grid[k]
+                _, _, lat_, lon_, _ = grid[k]
                 dlat = lat_-lat
                 dlon = lon_-lon
                 lat = lat_
                 lon = lon_
 
-                dlat_i = int(dlat/1e-3)
-                dlon_i = int(dlon/1e-3)
-                bs.pack_into('s13s14', msg, i, dlat_i, dlon_i)
+                bs.pack_into('s13s14', msg, i,
+                             round(dlat/1e-3), round(dlon/1e-3))
                 i += 27
 
         elif self.gtype == 2:  # grid type 2
-            gid, ofst, lat0, lon0, alt = grid[0]
+            _, _, lat0, lon0, _ = grid[0]
 
-            lat_i = int(lat0/1e-3)
-            lon_i = int(lon0/1e-3)
-            dlat_i = int(self.dlat/0.01)
-            dlon_i = int(self.dlon/0.01)
+            lat_i = round(lat0/1e-3)
+            lon_i = round(lon0/1e-3)
+            dlat_i = round(self.dlat/0.01)
+            dlon_i = round(self.dlon/0.01)
 
             bs.pack_into('s18s19u6u6u9u10b1', msg, i, lat_i, lon_i,
-                         self.nrow, self.ncol, dlat_i,  dlon_i, self.gma)
+                         self.nrow, self.ncol, dlat_i, dlon_i, self.gma)
             i += 69
 
             if self.gma:
@@ -4780,7 +4784,6 @@ class rtcme(cssre, rtcmUtil):
                 n = nlat*nlon
                 bs.pack_into('u'+str(n), msg, i, self.egpmask)
                 i += n
-                # iex, nex = self.decode_mask(egpmask, n, 0)
 
         return i
 
@@ -4794,7 +4797,7 @@ class rtcme(cssre, rtcmUtil):
         i += blen
 
         if self.subtype not in [sRTCM.SSR_PBIAS_EX]:
-            bs.pack_into('u4b1', msg, i, self.udi[self.sc_t[self.subtype]],
+            bs.pack_into('u4b1', msg, i, int(self.udi[self.sc_t[self.subtype]]),
                          self.mi)
             i += 5
 
@@ -4814,8 +4817,8 @@ class rtcme(cssre, rtcmUtil):
             bs.pack_into('b1u4', msg, i, self.iyaw, self.iexpb)
             i += 5
 
-        if self.subtype not in [sCSSR.VTEC, sRTCM.SSR_PBIAS, sRTCM.SSR_STEC,
-                                sRTCM.SSR_TROP]:
+        if self.subtype not in [sCSSR.VTEC, sRTCM.SSR_PBIAS, sRTCM.SSR_PBIAS_EX,
+                                sRTCM.SSR_STEC, sRTCM.SSR_TROP]:
             nsat = 0
             for sat in self.sat_n:
                 sys_, _ = sat2prn(sat)
@@ -4834,8 +4837,10 @@ class rtcme(cssre, rtcmUtil):
         sys, prn = sat2prn(sat)
         svid = prn
 
-        if self.msgtype == 4076:
+        if self.msgtype == 4076 or (41 <= self.msgtype <= 100):
             blen = 6
+            if sys == uGNSS.QZS:
+                svid = prn-192
         else:
             if sys == uGNSS.QZS:
                 blen = 4
@@ -5033,64 +5038,127 @@ class rtcme(cssre, rtcmUtil):
 
         return i
 
+    def encode_ssr_satant(self, msg, i):
+        """Encode GNSS Satellite Antenna Message (E80-E84)."""
+        sys_m = self.get_ssr_sys(self.msgtype)
+        sats = [s for s in self.antc if sat2prn(s)[0] == sys_m]
+        svids = [self.sat2svid(s) for s in sats]
+
+        pci = getattr(self, 'pci', True)
+        gdi = getattr(self, 'gdi', False)
+        ndi = any(
+            getattr(self.antc[s][f], 'naddc', None) is not None
+            for s in sats for f in self.antc[s]
+        )
+        emax = getattr(self, 'emax', 0)
+        nde = getattr(self, 'nde', 0)
+        if ndi and emax == 0:
+            for s in sats:
+                for f in self.antc[s]:
+                    naddc = getattr(self.antc[s][f], 'naddc', None)
+                    if naddc is not None and len(naddc) > 0:
+                        emax = len(naddc) - 1
+                        break
+                if emax > 0:
+                    break
+
+        bs.pack_into('u16u6b1b1b1', msg, i, self.pid, self.iods, pci, gdi, ndi)
+        i += 25
+        if ndi:
+            bs.pack_into('u5u4', msg, i, emax, nde)
+            i += 9
+
+        satmask = self.encode_mask(svids, 64)
+        bs.pack_into('b1u64', msg, i, len(svids) > 1, satmask)
+        i += 65
+
+        for s in sats:
+            freqs = sorted(self.antc[s].keys())
+            freqmask = self.encode_mask(freqs, 6)
+            bs.pack_into('b1u6', msg, i, len(freqs) > 1, freqmask)
+            i += 7
+            for f in freqs:
+                ac = self.antc[s][f]
+                nci = ac.nadc is not None
+                bs.pack_into('b1', msg, i, nci)
+                i += 1
+                if nci:
+                    bs.pack_into('s12', msg, i, self.ival(ac.nadc, 12, 1e-3))
+                    i += 12
+                if ndi:
+                    nb_pcv = 3 + nde
+                    fmt = 's' + str(nb_pcv)
+                    for k in range(emax + 1):
+                        val = ac.naddc[k] if (ac.naddc is not None and k < len(ac.naddc)) else np.nan
+                        bs.pack_into(fmt, msg, i, self.ival(val, nb_pcv, 1e-3))
+                        i += nb_pcv
+        return i
+
+    def encode_ssr_pbias_ex(self, msg, i, inet=0):
+        """Encode SSR Extended Satellite Phase Bias Property Message (E90-E94)."""
+        sys_m = self.get_ssr_sys(self.msgtype)
+        i = self.encode_head(msg, i, sys_m)
+        bs.pack_into('u4', msg, i, self.iexpb)
+        i += 4
+        inet = self.inet
+        for sat_ in self.lc[inet].pbias:
+            sys_, _ = sat2prn(sat_)
+            if sys_ != sys_m:
+                continue
+            wl_map = self.lc[inet].wl.get(sat_, {}) if hasattr(self.lc[inet], 'wl') else {}
+            for rsig in self.lc[inet].pbias[sat_]:
+                wl = wl_map.get(rsig, 0)
+                bs.pack_into('u2', msg, i, wl)
+                i += 2
+        return i
+
     def encode_ssr_trop(self, msg, i, inet=0):
-        """Encode SSR Tropspheric Correction Message."""
+        """Encode SSR Tropospheric Correction Message (E95)."""
         i = self.encode_head(msg, i)
         inet = self.gid
-        rmi = self.lc[inet].flg_trop & 1
-        # Grid ID: DF+022
-        # Residual model indicator DF+009
-        bs.pack_into('u10b1', msg, i, self.gid, rmi)
-        i += 11
-
-        # mapping function parameters
-        ah, bh, ch = self.lc[inet].maph
-        aw, bw, cw = self.lc[inet].mapw
-
-        dah = self.ival((ah-0.00118), 11, 2.5e-7)
-        dbh = self.ival((bh-0.00298), 9, 5e-6)
-        dch = self.ival((ch-0.0682), 9, 2e-4)
-        daw = self.ival((aw-0.000104), 13, 1e-6)
-        dbw = self.ival((bw-0.0015), 6, 2.5e-5)
-        dcw = self.ival((cw-0.048), 5, 2e-3)
-
-        # atmospheric model part
-        bs.pack_into(
-            's11s9s9s13s6s5', msg, i, dah, dbh, dch, daw, dbw, dcw)
-        i += 53
-
-        # functional term parameters
-        ct = self.lc[inet].ct
-
-        # hydrostatic
-        ct00h = self.ival((ct[0, 0]-2.3), 13, 0.1e-3)
-        ct01h = self.ival(ct[0, 1], 15, 0.01e-3)
-        ct10h = self.ival(ct[0, 2], 15, 0.01e-3)
-        # wet
-        ct00w = self.ival((ct[1, 0]-0.252), 13, 0.1e-3)
-        ct01w = self.ival(ct[1, 1], 15, 0.01e-3)
-        ct10w = self.ival(ct[1, 2], 15, 0.01e-3)
-
-        bs.pack_into('s13s15s15', msg, i, ct00h, ct10h, ct01h)
-        i += 43
-        bs.pack_into('s13s15s15', msg, i, ct00w, ct10w, ct01w)
-        i += 43
+        ofst = self.lc[inet].ofst
+        mmi = bool(getattr(self, 'mmi', True))
+        # Grid ID: DF+022, Grid Node Offset: DF+094, Model Info Indicator: DF+095
+        bs.pack_into('u10u12b1', msg, i, self.gid, ofst, mmi)
+        i += 23
 
         n = self.nlen
         m = self.mlen
 
-        if n > 0:
-            rh = self.lc[inet].dth
-        if m > 0:
-            rw = self.lc[inet].dtw
+        if mmi:  # Model Information Part (Table 2.6-114)
+            ah, bh, ch = self.lc[inet].maph
+            aw, bw, cw = self.lc[inet].mapw
 
-        if rmi:  # residual information part
-            ng = self.lc[inet].ng
-            ofst = self.lc[inet].ofst
+            dah = self.ival((ah-0.00118), 11, 2.5e-7)
+            dbh = self.ival((bh-0.00298), 9, 5e-6)
+            dch = self.ival((ch-0.0682), 9, 2e-4)
+            daw = self.ival((aw-0.000104), 13, 1e-6)
+            dbw = self.ival((bw-0.0015), 6, 2.5e-5)
+            dcw = self.ival((cw-0.048), 5, 2e-3)
 
-            bs.pack_into('u12u12u4u4', msg, i, ofst, ng, n, m)
-            i += 32
+            bs.pack_into(
+                's11s9s9s13s6s5', msg, i, dah, dbh, dch, daw, dbw, dcw)
+            i += 53
 
+            ct = self.lc[inet].ct
+            ct00h = self.ival((ct[0, 0]-2.3), 13, 0.1e-3)
+            ct01h = self.ival(ct[0, 1], 15, 0.01e-3)
+            ct10h = self.ival(ct[0, 2], 15, 0.01e-3)
+            ct00w = self.ival((ct[1, 0]-0.252), 13, 0.1e-3)
+            ct01w = self.ival(ct[1, 1], 15, 0.01e-3)
+            ct10w = self.ival(ct[1, 2], 15, 0.01e-3)
+
+            bs.pack_into('s13s15s15', msg, i, ct00h, ct10h, ct01h)
+            i += 43
+            bs.pack_into('s13s15s15', msg, i, ct00w, ct10w, ct01w)
+            i += 43
+            bs.pack_into('u4u4', msg, i, n, m)
+            i += 8
+
+        ng = self.lc[inet].ng
+        if (n > 0 or m > 0) and ng > 0:  # Residual Part (Table 2.6-115)
+            rh = self.lc[inet].dth if n > 0 else None
+            rw = self.lc[inet].dtw if m > 0 else None
             for k in range(ofst, ofst+ng):
                 if n > 0:
                     rh_ = self.ival(rh[k], n, 0.1e-3)
@@ -5108,18 +5176,11 @@ class rtcme(cssre, rtcmUtil):
         sys_m = self.get_ssr_sys(self.msgtype)
         i = self.encode_head(msg, i, sys_m)
 
-        inet = self.inet
-
-        pmi = (self.lc[inet].flg_stec >> 1) & 1
-        rmi = self.lc[inet].flg_stec & 1
-
-        # Grid ID DF+22
-        # Polynomial Model Indicator DF+96
-        # Residual Model Indicator
-        bs.pack_into('u10b1b1', msg, i, self.gid, pmi, rmi)
-        i += 12
-
         inet = self.gid
+        ofst = self.lc[inet].ofst
+        mmi = bool(getattr(self, 'mmi', True))
+        pmi = bool((self.lc[inet].flg_stec >> 1) & 1)
+        rmi = bool(self.lc[inet].flg_stec & 1)
 
         svid = []
         sat = []
@@ -5134,18 +5195,26 @@ class rtcme(cssre, rtcmUtil):
                 stype = self.lc[inet].stype[sat_]
 
         satmask = self.encode_mask(svid, 64)
-        bs.pack_into('u64', msg, i, satmask)
-        i += 64
+        # Grid ID DF+022, Grid Node Offset DF+094, Model Info DF+095,
+        # Poly Model DF+096, Satellite mask DF394
+        bs.pack_into('u10u12b1b1u64', msg, i, self.gid, ofst, mmi, pmi, satmask)
+        i += 88
 
-        # Zenith-mapped STEC Polynomial Gradient Indicator DF+60
-        if pmi:  # polynomial model information part
-            pgi = stype > 0
-            bs.pack_into('b1', msg, i, pgi)
-            i += 1
+        pgi = stype > 0
+        rlen = getattr(self, 'rlen', 15) if rmi else 0
+        scl = getattr(self, 'scl_iono', 2e-3)
 
+        if mmi:  # Model Information Part (Table 2.6-117)
+            bs.pack_into('b1u4', msg, i, pgi, rlen)
+            i += 5
+            if rlen > 0:
+                sf = round(np.log(scl/1e-3)/np.log(2))
+                bs.pack_into('u3', msg, i, sf)  # DF+073
+                i += 3
+
+        if pmi:  # Polynomial Model Part (Table 2.6-118)
             for sat_ in sat:
                 ci = self.lc[inet].ci[sat_]
-
                 c00i = self.ival(ci[0], 17, 0.01)
                 bs.pack_into('s17', msg, i, c00i)
                 i += 17
@@ -5155,36 +5224,23 @@ class rtcme(cssre, rtcmUtil):
                     bs.pack_into('s18s18', msg, i, c01i, c10i)
                     i += 36
 
-        if rmi:  # residual model information part
+        if rlen > 0 and self.lc[inet].ng > 0:  # Residual Part (Table 2.6-119)
             ng = self.lc[inet].ng
-            ofst = self.lc[inet].ofst
-            rlen = 18  # TBD
-            scl = 2e-3  # TBD
-
-            grid = self.grid[self.grid['nid'] == self.inet]
-            lat0 = grid[0]['lat']
-            lon0 = grid[0]['lon']
-
-            bs.pack_into('u12u12u5', msg, i, ofst, ng, rlen)
-            i += 29
-            if rlen > 0:
-                # Zenith-mapped STEC Grid Point Residual
-                # Resolution Scale Factor Exponent
-                sf = np.log(scl/1e-3)/np.log(2)
-                bs.pack_into('u3', msg, i, sf)  # DF+073
-                i += 3
-
+            grid_all = getattr(self, 'grid', None)
+            grid = grid_all[grid_all['nid'] == inet] if isinstance(grid_all, np.ndarray) else None
+            lat0 = grid[0]['lat'] if grid is not None and len(grid) > 0 else 0.0
+            lon0 = grid[0]['lon'] if grid is not None and len(grid) > 0 else 0.0
             fmt = 's'+str(rlen)
             for sat_ in sat:
                 ci = self.lc[inet].ci[sat_]
                 for j in range(ofst, ofst+ng):
                     dstec = self.lc[inet].dstec[sat_][j]
-                    if np.abs(ci[3]) > 0:
+                    if len(ci) > 3 and np.abs(ci[3]) > 0 and grid is not None:
                         dlat = grid[j]['lat']-lat0
                         dlon = grid[j]['lon']-lon0
                         dstec += [dlat*dlon, dlat**2, dlon**2]@ci[3:]
 
-                    res = int(dstec/scl)
+                    res = self.ival(dstec, rlen, scl)
                     bs.pack_into(fmt, msg, i, res)
                     i += rlen
 
@@ -5229,13 +5285,13 @@ class rtcme(cssre, rtcmUtil):
             i = self.encode_cssr_cbias(msg, i)
         elif self.msgtype >= 80 and self.msgtype < 85:
             self.subtype = sRTCM.SSR_SATANT
-            # i = self.encode_ssr_satant(msg, i)
+            i = self.encode_ssr_satant(msg, i)
         elif self.msgtype >= 85 and self.msgtype < 90:
             self.subtype = sRTCM.SSR_PBIAS
             i = self.encode_cssr_pbias(msg, i)
         elif self.msgtype >= 90 and self.msgtype < 95:
             self.subtype = sRTCM.SSR_PBIAS_EX
-            # i = self.encode_ssr_pbias_ex(msg, i)
+            i = self.encode_ssr_pbias_ex(msg, i)
         elif self.msgtype == 95:
             self.subtype = sRTCM.SSR_TROP
             i = self.encode_ssr_trop(msg, i)
